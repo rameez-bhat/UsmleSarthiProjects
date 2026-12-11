@@ -9,10 +9,12 @@ export function BookingsPage({
   notify,
   profile,
   viewAttendee,
+  rescheduleBooking,
 }) {
   return (
     <Bookings
       bookings={bookings}
+      reschedule={rescheduleBooking}
       viewAttendee={viewAttendee}
       zone={profile.timezone}
       cancel={cancelBooking}

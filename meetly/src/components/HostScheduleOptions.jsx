@@ -1,10 +1,17 @@
+import { scheduleWeekdays, monthlyEasternExample } from "../weekly-schedule";
+import {
+  formatScheduleTime,
+  savedHostTimezone,
+} from "../host-schedule-display";
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { DateRangeCalendar } from "./DateRangeCalendar";
 import { fitsAvailabilityPreview } from "../host-availability-preview";
 import { compileScheduleBlocks } from "../schedule-blocks";
-import { zones } from "../shared/utils";
+import { zones, dateInZone } from "../shared/utils";
 const newBlock = () => ({
   dateMode: "range",
+  weekdays: [1, 2, 3, 4, 5, 6, 7],
   dates: [""],
   from: "",
   to: "",
@@ -20,9 +27,22 @@ export function HostScheduleOptions({
   availability,
 }) {
   const [blocks, setBlocks] = useState(() => [newBlock()]);
-  const [zone, setZone] = useState(timezone || "UTC");
+  const [zone, setZone] = useState(
+    () => timezone || savedHostTimezone(uid, {}, value, "UTC"),
+  );
+  const today = dateInZone(Date.now(), zone);
+  const [lastCalendarMonth, setLastCalendarMonth] = useState(() =>
+    today.slice(0, 7),
+  );
   const [removed, setRemoved] = useState([]);
   const [showAll, setShowAll] = useState(false);
+  const [patternMonth, setPatternMonth] = useState(
+    `${new Date().getFullYear()}-12`,
+  );
+  const [availabilityDecision, setAvailabilityDecision] = useState(null);
+  const [confirmAvailability, setConfirmAvailability] = useState(false);
+  let outside = [];
+  let candidateKey = "";
   const update = (index, patch) =>
     setBlocks((old) =>
       old.map((b, i) => (i === index ? { ...b, ...patch } : b)),
@@ -35,16 +55,24 @@ export function HostScheduleOptions({
     b.dateMode === "range" ? b.from || b.to : b.dates.some(Boolean),
   );
   try {
-    const compiled = compileScheduleBlocks(blocks, uid, zone, duration);
+    const compiled = compileScheduleBlocks(blocks, uid, zone, duration, today);
     replaceDates = compiled.replaceDates;
     slots = compiled.slots.filter(
       (s) => !removed.includes(`${s.date}|${s.time}`),
     );
     if (availability) {
       const before = slots.length;
-      slots = slots.filter((s) =>
-        fitsAvailabilityPreview(s, availability, duration),
+      outside = slots.filter(
+        (s) => !fitsAvailabilityPreview(s, availability, duration),
       );
+      candidateKey = JSON.stringify({ slots, duration, availability });
+      const includeOutside =
+        availabilityDecision?.key === candidateKey &&
+        availabilityDecision.include;
+      slots = slots.flatMap((s) => {
+        if (fitsAvailabilityPreview(s, availability, duration)) return [s];
+        return includeOutside ? [{ ...s, availabilityOverride: true }] : [];
+      });
       excluded = before - slots.length;
     }
     if (dirty && !slots.length)
@@ -52,11 +80,26 @@ export function HostScheduleOptions({
   } catch (problem) {
     error = problem.message;
   }
+  const needsDecision =
+    outside.length > 0 && availabilityDecision?.key !== candidateKey;
+  useEffect(() => {
+    if (!needsDecision || !candidateKey) {
+      setConfirmAvailability(false);
+      return;
+    }
+    const timer = setTimeout(() => setConfirmAvailability(true), 700);
+    return () => clearTimeout(timer);
+  }, [candidateKey, needsDecision]);
   const key = JSON.stringify({
     hostUid: uid,
+    timezone: zone,
     slots,
     replaceDates,
-    error: dirty ? error : "",
+    error: needsDecision
+      ? "Confirm whether to include times outside availability."
+      : dirty
+        ? error
+        : "",
     dirty: !!dirty,
   });
   useEffect(() => {
@@ -66,6 +109,63 @@ export function HostScheduleOptions({
   return (
     <fieldset className="host-schedule-card">
       <legend>{name}</legend>
+      {confirmAvailability &&
+        needsDecision &&
+        createPortal(
+          <div
+            className="availability-confirm-overlay"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
+            <section
+              className="availability-confirm-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby={`availability-title-${uid}`}
+            >
+              <h2 id={`availability-title-${uid}`}>
+                Add times outside availability?
+              </h2>
+              <p>
+                {outside.length} selected appointments for {name} fall outside
+                saved Availability. Add them as exceptions for this event?
+              </p>
+              <p className="small-text">
+                Calendar conflicts and existing bookings will still be checked.
+              </p>
+              <div className="short-link-actions">
+                <button
+                  type="button"
+                  className="primary"
+                  autoFocus
+                  onClick={() => {
+                    setAvailabilityDecision({
+                      key: candidateKey,
+                      include: true,
+                    });
+                    setConfirmAvailability(false);
+                  }}
+                >
+                  Yes, add these slots
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setAvailabilityDecision({
+                      key: candidateKey,
+                      include: false,
+                    });
+                    setConfirmAvailability(false);
+                  }}
+                >
+                  Cancel — use available times
+                </button>
+              </div>
+            </section>
+          </div>,
+          document.body,
+        )}
       <p>
         {duration} minute appointments ·{" "}
         {value.filter((s) => s.hostUid === uid).length} saved choices
@@ -83,6 +183,46 @@ export function HostScheduleOptions({
           ))}
         </select>
       </label>
+      <details className="host-schedule-section">
+        <summary>Quick monthly weekly schedule</summary>
+        <label>
+          Schedule month
+          <input
+            type="month"
+            min={today.slice(0, 7)}
+            value={patternMonth}
+            onChange={(e) => setPatternMonth(e.target.value)}
+          />
+        </label>
+        <p>Mon/Tue: 10 AM–2 PM · Fri: 6–9 PM · Sat/Sun: 10 AM–6 PM.</p>
+        <p className="small-text">
+          Adds three editable blocks for the selected month and sets this host’s
+          schedule timezone to America/New_York (Eastern Time).
+        </p>
+        <button
+          type="button"
+          className="secondary"
+          disabled={
+            !/^\d{4}-(0[1-9]|1[0-2])$/.test(patternMonth) ||
+            patternMonth < today.slice(0, 7)
+          }
+          onClick={() => {
+            setZone("America/New_York");
+            setBlocks((old) => [
+              ...old,
+              ...monthlyEasternExample(patternMonth).map((block) => ({
+                ...block,
+                from:
+                  block.from < dateInZone(Date.now(), "America/New_York")
+                    ? dateInZone(Date.now(), "America/New_York")
+                    : block.from,
+              })),
+            ]);
+          }}
+        >
+          Add this monthly pattern
+        </button>
+      </details>
       {blocks.map((block, index) => (
         <fieldset key={index} className="host-schedule-section">
           <legend>
@@ -151,13 +291,71 @@ export function HostScheduleOptions({
               <option value="single">Single date</option>
             </select>
           </label>
+          {block.dateMode === "range" && (
+            <fieldset className="weekday-selection">
+              <legend>Repeat only on these weekdays</legend>
+              <div className="weekday-options">
+                {scheduleWeekdays.map(([day, label]) => (
+                  <label key={day} className="weekday-choice">
+                    <input
+                      type="checkbox"
+                      checked={(
+                        block.weekdays || [1, 2, 3, 4, 5, 6, 7]
+                      ).includes(day)}
+                      onChange={(e) =>
+                        update(index, {
+                          weekdays: e.target.checked
+                            ? [...(block.weekdays || []), day]
+                            : (block.weekdays || [1, 2, 3, 4, 5, 6, 7]).filter(
+                                (d) => d !== day,
+                              ),
+                        })
+                      }
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+              <div className="short-link-actions">
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => update(index, { weekdays: [1, 2, 3, 4, 5] })}
+                >
+                  Weekdays
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => update(index, { weekdays: [6, 7] })}
+                >
+                  Weekends
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() =>
+                    update(index, { weekdays: [1, 2, 3, 4, 5, 6, 7] })
+                  }
+                >
+                  Every day
+                </button>
+              </div>
+            </fieldset>
+          )}
           {block.dateMode === "range" ? (
             <div className="range-editor-row">
               <DateRangeCalendar
                 label={`${name} block ${index + 1}`}
+                minDate={today}
+                initialMonth={block.calendarMonth}
+                onMonthChange={setLastCalendarMonth}
                 from={block.from}
                 to={block.to}
-                onChange={(from, to) => update(index, { from, to })}
+                onChange={(from, to) => {
+                  setLastCalendarMonth((to || from).slice(0, 7));
+                  update(index, { from, to });
+                }}
               />
               <div className="range-editor-fields">
                 {[
@@ -168,6 +366,7 @@ export function HostScheduleOptions({
                     {label}
                     <input
                       type="date"
+                      min={today}
                       value={block[field]}
                       onChange={(e) =>
                         update(index, { [field]: e.target.value })
@@ -188,6 +387,7 @@ export function HostScheduleOptions({
                     Date {di + 1}
                     <input
                       type="date"
+                      min={today}
                       value={date}
                       onChange={(e) =>
                         update(index, {
@@ -238,7 +438,18 @@ export function HostScheduleOptions({
       <button
         type="button"
         className="secondary"
-        onClick={() => setBlocks((old) => [...old, newBlock()])}
+        onClick={() =>
+          setBlocks((old) => [
+            ...old,
+            {
+              ...newBlock(),
+              calendarMonth:
+                lastCalendarMonth < today.slice(0, 7)
+                  ? today.slice(0, 7)
+                  : lastCalendarMonth,
+            },
+          ])
+        }
       >
         Add schedule block
       </button>
@@ -262,7 +473,7 @@ export function HostScheduleOptions({
                 ])
               }
             >
-              Remove date
+              Remove all slots for this date
             </button>
             <div>
               {slots
@@ -276,7 +487,7 @@ export function HostScheduleOptions({
                       setRemoved((old) => [...old, `${s.date}|${s.time}`])
                     }
                   >
-                    {s.time} ×
+                    {formatScheduleTime(s.time)} ×
                   </button>
                 ))}
             </div>
@@ -301,6 +512,14 @@ export function HostScheduleOptions({
           Restore removed preview times
         </button>
       )}
+      {availabilityDecision?.key === candidateKey &&
+        availabilityDecision.include &&
+        outside.length > 0 && (
+          <p role="status">
+            {outside.length} appointments will be added as availability
+            exceptions.
+          </p>
+        )}
       {availability && (
         <p role="status">
           {excluded} appointments outside this host’s Availability were

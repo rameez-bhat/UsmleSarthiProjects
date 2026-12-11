@@ -1,13 +1,31 @@
 import { test, expect, vi, afterEach } from "vitest";
-const state = vi.hoisted(() => ({ getDoc: vi.fn() }));
+const state = vi.hoisted(() => ({
+  getDoc: vi.fn(),
+  busy: [],
+  listener: null,
+  unsubscribe: vi.fn(),
+}));
 vi.mock("./firebase", () => ({ db: {} }));
 vi.mock("firebase/firestore", () => ({
   doc: (_db, ...path) => path.join("/"),
   getDoc: state.getDoc,
+  collection: (_db, path) => path,
+  query: (...args) => args,
+  where: (...args) => args,
+  getDocs: async () => ({ docs: state.busy }),
+  onSnapshot: (_query, listener) => {
+    state.listener = listener;
+    return state.unsubscribe;
+  },
 }));
 import { publishedSlots } from "./published-slots";
 import { loadPublishedSlots } from "./published-slots-direct";
-afterEach(() => state.getDoc.mockReset());
+afterEach(() => {
+  state.getDoc.mockReset();
+  state.busy = [];
+  state.listener = null;
+  state.unsubscribe.mockReset();
+});
 const event = {
   id: "event",
   ownerId: "host",
@@ -78,4 +96,29 @@ test("fixed events publish their exact scheduled instant without hostSlots", () 
       start + 1,
     ).slots,
   ).toHaveLength(0);
+});
+
+test("direct busy query hides booked times immediately and subscription restores cancellations", async () => {
+  state.getDoc.mockResolvedValue({ exists: () => false });
+  const slot = event.hostSlots[0];
+  state.busy = [
+    {
+      id: "booking",
+      data: () => ({
+        hostUid: "host",
+        start: slot.startAt,
+        end: slot.startAt + 1800000,
+        startAt: slot.startAt,
+        timezone: "UTC",
+      }),
+    },
+  ];
+  const result = await loadPublishedSlots(event);
+  expect(result.slots).toHaveLength(0);
+  const update = vi.fn();
+  const unsubscribe = result.subscribe(update, vi.fn());
+  state.listener({ docs: [] });
+  expect(update.mock.lastCall[0].slots).toHaveLength(1);
+  unsubscribe();
+  expect(state.unsubscribe).toHaveBeenCalled();
 });

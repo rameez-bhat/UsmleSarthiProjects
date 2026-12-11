@@ -3531,3 +3531,193 @@ a.nav-item {
     flex: 1 1 auto;
   }
 }
+
+.availability-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: #152c2466;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.availability-confirm-dialog {
+  width: min(100%, 520px);
+  max-height: 85vh;
+  overflow: auto;
+  background: white;
+  padding: 28px;
+  border-radius: 16px;
+  box-shadow: 0 20px 70px #10251d33;
+}
+.availability-confirm-dialog h2 {
+  margin: 0 0 16px;
+  font-size: 21px;
+}
+.availability-confirm-dialog p {
+  line-height: 1.7;
+  margin-bottom: 18px;
+}
+
+.weekday-selection {
+  margin: 16px 0;
+  padding: 14px;
+  border: 1px solid #dce7e1;
+  border-radius: 10px;
+}
+.weekday-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.host-schedule-card .weekday-choice {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border: 1px solid #dce7e1;
+  border-radius: 8px;
+  background: white;
+  font-size: 13px;
+  cursor: pointer;
+}
+.host-schedule-card .weekday-choice:has(input:checked) {
+  background: #e8f3ed;
+  border-color: #176b57;
+  color: #176b57;
+}
+.host-schedule-card .weekday-choice input {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 0;
+  flex: 0 0 16px;
+}
+
+.meeting-filter-bar {
+  display: grid;
+  grid-template-columns: 1.2fr 1.5fr 1fr 1fr;
+  gap: 14px;
+  margin-bottom: 18px;
+}
+.meeting-filter-bar label {
+  font-size: 12px;
+  min-width: 0;
+}
+.meeting-presets {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.meeting-presets .tabs {
+  flex-wrap: wrap;
+}
+.meeting-presets > span {
+  font-size: 12px;
+  color: #728177;
+}
+.host-meeting-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+.host-meeting-layout.has-selection {
+  grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr);
+}
+.meeting-day-heading {
+  margin: 20px 0 12px;
+  font-size: 16px;
+}
+.host-meeting-row {
+  display: block;
+  text-align: left;
+  width: 100%;
+  background: white;
+  border: 1px solid #e1e8e3;
+  border-left: 5px solid #d0a550;
+  padding: 22px;
+  border-radius: 9px;
+  margin-bottom: 10px;
+  line-height: 1.7;
+}
+.host-meeting-row:hover,
+.host-meeting-row.is-selected {
+  background: #f1f8f4;
+  border-color: #176b57;
+}
+.host-meeting-row strong {
+  font-size: 16px;
+  color: #213e33;
+}
+.host-meeting-row span {
+  font-size: 13px;
+  color: #63776b;
+}
+.host-meeting-row small {
+  display: block;
+  font-size: 13px;
+  color: #203e32;
+  margin-top: 7px;
+}
+.host-booking-detail {
+  padding: 24px;
+  border: 1px solid #dce7e1;
+  border-radius: 12px;
+  background: white;
+  position: sticky;
+  top: 20px;
+  max-height: calc(100vh - 50px);
+  overflow: auto;
+}
+.host-booking-detail h2 {
+  font-size: 21px;
+  margin: 20px 0 10px;
+}
+.host-booking-detail p {
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.booking-zone-times {
+  background: #f3f7f4;
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin: 18px 0;
+  font-size: 13px;
+}
+.booking-detail-note {
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+.host-booking-detail .booking-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 20px;
+}
+@media (max-width: 1000px) {
+  .meeting-filter-bar {
+    grid-template-columns: 1fr 1fr;
+  }
+  .host-meeting-layout.has-selection {
+    grid-template-columns: 1fr;
+  }
+  .host-booking-detail {
+    position: static;
+    max-height: none;
+  }
+}
+@media (max-width: 520px) {
+  .meeting-filter-bar {
+    grid-template-columns: 1fr;
+  }
+  .host-meeting-row {
+    padding: 16px;
+  }
+}

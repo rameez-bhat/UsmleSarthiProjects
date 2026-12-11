@@ -10,7 +10,7 @@ test("requires Google for every host including organizer even with Zoom connecte
     { name: "Pawan", providers: [] },
     { name: "Aasifa", providers: ["google"] },
   ]);
-  assert.match(result, /Shafi: please connect your Google account to SAMAY/);
+  assert.match(result, /Shafi: please connect your Google Calendar to SAMAY/);
   assert.match(result, /Pawan: please connect/);
   assert.doesNotMatch(result, /Aasifa/);
   assert.equal(

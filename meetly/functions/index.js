@@ -1,3 +1,5 @@
+import { publicBusy } from "./public-busy.js";
+import { eventAttendeeContent } from "../shared/attendee-email-content.js";
 import { sameBookingSettings } from "./booking-settings.js";
 import { isGroupHostEnabled, activeGroupEvent } from "../shared/group-hosts.js";
 import { normalizeQuestions, validateQuestionAnswers } from "./questions.js";
@@ -70,7 +72,10 @@ import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import { DATABASE_ID, schedulerDatabase } from "./database.js";
 import { onCall, onRequest, HttpsError } from "firebase-functions/v2/https";
-import { onDocumentCreated } from "firebase-functions/v2/firestore";
+import {
+  onDocumentCreated,
+  onDocumentWritten,
+} from "firebase-functions/v2/firestore";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { logger } from "firebase-functions";
 import { DateTime } from "luxon";
@@ -196,6 +201,7 @@ function eventInput(v, uid) {
     eventKind: v.eventKind === "group" ? "group" : "individual",
     title: text(v.title, 80),
     description: text(v.description, 2000),
+    attendeeEmailContent: text(v.attendeeEmailContent, 5000),
     duration: Number(v.duration),
     minNotice: Number(v.minNotice ?? 120),
     horizonDays: Number(v.horizonDays ?? 60),
@@ -278,6 +284,36 @@ function eventInput(v, uid) {
   return e;
 }
 // No role claims supplied by the browser are accepted.
+export const schedulerAdminVerifyEmail = wrap(async (r) => {
+  const actorUid = verified(r);
+  if (r.auth.token.samayAdminActor)
+    throw new HttpsError(
+      "permission-denied",
+      "Exit the managed account first.",
+    );
+  await requireAdmin(actorUid);
+  const targetUid = safeId(r.data.uid);
+  const auth = getAdminAuth();
+  const target = await auth.getUser(targetUid);
+  if (target.disabled || !target.email)
+    throw new HttpsError(
+      "failed-precondition",
+      "An active account with an email address is required.",
+    );
+  const audit = collection("audit").doc();
+  await audit.set({
+    action: "admin-email-verification",
+    actorUid,
+    targetUid,
+    email: target.email,
+    at: Date.now(),
+    status: "requested",
+  });
+  if (!target.emailVerified)
+    await auth.updateUser(targetUid, { emailVerified: true });
+  await audit.update({ status: "completed", completedAt: Date.now() });
+  return { uid: targetUid, email: target.email, emailVerified: true };
+});
 export const schedulerAdminLogin = wrap(async (r) => {
   const actorUid = verified(r);
   return issueManagedLogin({
@@ -290,6 +326,18 @@ export const schedulerAdminLogin = wrap(async (r) => {
   });
 });
 export const schedulerAccess = wrap(async (r) => accessForUid(user(r)));
+export const schedulerHostCalendarStatus = wrap(async (r) => {
+  const actor = await hostUser(r);
+  const uids = selectedUids(r.data.uids);
+  if (uids.some((uid) => uid !== actor)) await requireAdmin(actor);
+  const hosts = await Promise.all(
+    uids.map(async (uid) => {
+      const providers = await connections(uid);
+      return { uid, connected: providers.includes("google") };
+    }),
+  );
+  return { hosts };
+});
 export const schedulerWorkspace = wrap(async (r) => {
   const uid = await hostUser(r);
   const [host, events, bookings, links, organized] = await Promise.all([
@@ -782,6 +830,27 @@ export const schedulerSaveEvent = slotWrap(async (r) => {
   if (!hostSnapshot.exists) bad("Complete your profile first.");
   const organizer = hostSnapshot.data(),
     data = eventInput(r.data, uid);
+  const contentHostIds = [uid, ...(r.data.teamHostUids || [])];
+  for (const field of ["hostDescriptions", "hostEmailContents"])
+    data[field] = Object.fromEntries(
+      contentHostIds
+        .filter((hostUid) => typeof r.data[field]?.[hostUid] === "string")
+        .map((hostUid) => [
+          hostUid,
+          text(
+            r.data[field][hostUid],
+            field === "hostDescriptions" ? 2000 : 5000,
+          ),
+        ]),
+    );
+  data.hostScheduleTimezones = Object.fromEntries(
+    Object.entries(r.data.hostScheduleTimezones || {}).filter(
+      ([hostUid, zone]) =>
+        [uid, ...(r.data.teamHostUids || [])].includes(hostUid) &&
+        typeof zone === "string" &&
+        DateTime.now().setZone(zone).isValid,
+    ),
+  );
   Object.assign(data, applyEventPolicy(r.data, data, organizer), {
     participantUids,
     assignmentMode: r.data.assignmentMode || "named",
@@ -875,7 +944,10 @@ export const schedulerSaveEvent = slotWrap(async (r) => {
   const googleError = googleConnectionError(
     googleRequirements.filter(
       (_, i) =>
-        eventForHost(data, googleHostIds[i]).location === "google-meet" &&
+        (eventForHost(data, googleHostIds[i]).location === "google-meet" ||
+          (r.data.hostSlots || []).some(
+            (slot) => slot.hostUid === googleHostIds[i],
+          )) &&
         (data.eventKind !== "group" ||
           (isGroupHostEnabled(data, googleHostIds[i]) &&
             (r.data.hostSlots || []).some(
@@ -930,6 +1002,7 @@ export const schedulerSaveEvent = slotWrap(async (r) => {
     data.hostSlots = data.hostSlots.filter(
       (slot) =>
         !isGroupHostEnabled(data, slot.hostUid) ||
+        slot.availabilityOverride === true ||
         fitsHostAvailability(slot, profiles.get(slot.hostUid), data.duration),
     );
     if (
@@ -1246,6 +1319,7 @@ export const schedulerSaveEvent = slotWrap(async (r) => {
         eventId: id,
         eventTitle: data.title,
         eventDescription: data.description || "",
+        ...eventAttendeeContent(data, chosen.uid),
         hostName: chosen.host.name,
         hostEmail: chosen.host.email,
         timezone: organizer.timezone,
@@ -1276,6 +1350,24 @@ export const schedulerSaveEvent = slotWrap(async (r) => {
         externalIds: {},
         createdAt: Date.now(),
         updatedAt: Date.now(),
+      });
+      tx.set(collection("public_busy").doc(bookingRef.id), {
+        expiresAt: Math.max(
+          lockEnd,
+          DateTime.fromMillis(start, {
+            zone: chosen.host.timezone || organizer.timezone || "UTC",
+          })
+            .endOf("day")
+            .toMillis(),
+        ),
+        hostUid: chosen.uid,
+        start: lockStart,
+        end: lockEnd,
+        startAt: start,
+        timezone: chosen.host.timezone || organizer.timezone || "UTC",
+        hostDate: DateTime.fromMillis(start, {
+          zone: chosen.host.timezone || organizer.timezone || "UTC",
+        }).toISODate(),
       });
       if (emailAllowed(data.notifications, "invitation"))
         for (const p of resolved)
@@ -1371,8 +1463,10 @@ export const schedulerSaveOwnSlots = slotWrap(async (r) => {
         selfSchedulingHostUids: [],
       })
     : [];
-  slots = slots.filter((slot) =>
-    fitsHostAvailability(slot, profile, event.duration),
+  slots = slots.filter(
+    (slot) =>
+      slot.availabilityOverride === true ||
+      fitsHostAvailability(slot, profile, event.duration),
   );
   const newSlots = slots.filter(
     (slot) =>
@@ -1381,15 +1475,12 @@ export const schedulerSaveOwnSlots = slotWrap(async (r) => {
       ),
   );
   if (newSlots.length) {
-    const ownEvent = eventForHost(event, uid);
-    if (
-      ownEvent.location === "google-meet" &&
-      !ownEvent.locationValue &&
-      !(await connections(uid)).includes("google")
-    )
+    if (!(await connections(uid)).includes("google"))
       throw new HttpsError(
         "failed-precondition",
-        "Connect your Google account in Integrations before publishing Google Meet slots.",
+        googleConnectionError([
+          { name: hostConnectionLabel(profile, {}, uid), providers: [] },
+        ]),
       );
     const start =
       Math.min(...newSlots.map((slot) => slot.startAt)) -
@@ -1453,8 +1544,30 @@ export const schedulerSaveOwnSlots = slotWrap(async (r) => {
         "The meeting or your availability changed. Refresh and try again.",
       );
     const allSlots = replaceOwnSlots(current.data(), uid, slots);
+    const hostScheduleTimezones = {
+      ...event.hostScheduleTimezones,
+      ...(typeof r.data.timezone === "string" &&
+      DateTime.now().setZone(r.data.timezone).isValid
+        ? { [uid]: r.data.timezone }
+        : {}),
+    };
+    const hostDescriptions = {
+      ...event.hostDescriptions,
+      ...(typeof r.data.hostDescription === "string"
+        ? { [uid]: text(r.data.hostDescription, 2000) }
+        : {}),
+    };
+    const hostEmailContents = {
+      ...event.hostEmailContents,
+      ...(typeof r.data.emailContent === "string"
+        ? { [uid]: text(r.data.emailContent, 5000) }
+        : {}),
+    };
     tx.update(ref, {
+      hostDescriptions,
+      hostEmailContents,
       hostSlots: allSlots,
+      hostScheduleTimezones,
       slotsVersion: (event.slotsVersion || 0) + 1,
       updatedAt: Date.now(),
     });
@@ -1473,7 +1586,17 @@ export const schedulerSaveOwnSlots = slotWrap(async (r) => {
     });
     tx.set(
       collection("host_assignments").doc(`${id}_${uid}`),
-      hostAssignment(id, { ...event, hostSlots: allSlots }, uid),
+      hostAssignment(
+        id,
+        {
+          ...event,
+          hostSlots: allSlots,
+          hostScheduleTimezones,
+          hostDescriptions,
+          hostEmailContents,
+        },
+        uid,
+      ),
     );
     tx.create(collection("audit").doc(), {
       action: "host-own-slots-updated",
@@ -1535,6 +1658,8 @@ function publicEvent(doc) {
     hostPhones,
     hostLocations,
     selfSchedulingHostUids,
+    hostEmailContents,
+    attendeeEmailContent,
     slotsVersion,
     ...event
   } = doc.data();
@@ -1551,6 +1676,61 @@ function publicEvent(doc) {
     assignedCount: participantUids.length,
   };
 }
+async function ensurePublicBusy(hostIds) {
+  await Promise.all(
+    [...new Set(hostIds)].map(async (uid) => {
+      const marker = collection("busy_initialized").doc(uid);
+      if ((await marker.get()).exists) return;
+      const existing = await collection("bookings")
+        .where("ownerId", "==", uid)
+        .get();
+      for (const booking of existing.docs) {
+        if (!publicBusy(booking.data())) continue;
+        await db.runTransaction(async (tx) => {
+          const current = await tx.get(booking.ref);
+          const row = publicBusy(current.data());
+          if (row) tx.set(collection("public_busy").doc(booking.id), row);
+          else tx.delete(collection("public_busy").doc(booking.id));
+        });
+      }
+      await marker.set({ initializedAt: Date.now() });
+    }),
+  );
+}
+export const schedulerBookingBusy = onDocumentWritten(
+  {
+    region,
+    database: DATABASE_ID,
+    document: "scheduler_bookings/{bookingId}",
+    retry: true,
+  },
+  async (event) => {
+    const id = event.params.bookingId;
+    await db.runTransaction(async (tx) => {
+      const current = await tx.get(collection("bookings").doc(id));
+      const row = publicBusy(current.data());
+      if (row) tx.set(collection("public_busy").doc(id), row);
+      else tx.delete(collection("public_busy").doc(id));
+    });
+  },
+);
+async function publicHostContacts(event) {
+  const ids = [
+    ...new Set([event.ownerId, ...(event.teamHostUids || [])]),
+  ].filter(Boolean);
+  if (!ids.length) return {};
+  const hosts = await db.getAll(
+    ...ids.map((uid) => collection("hosts").doc(uid)),
+  );
+  return Object.fromEntries(
+    hosts
+      .filter((h) => h.exists)
+      .map((h) => [
+        h.id,
+        { name: h.data().name || "Host", email: h.data().email || "" },
+      ]),
+  );
+}
 export const schedulerPublicPage = wrap(async (r) => {
   await throttle(r, "page");
   const s = await collection("slugs").doc(safeId(r.data.slug)).get();
@@ -1563,6 +1743,10 @@ export const schedulerPublicPage = wrap(async (r) => {
       .where("ownerId", "==", host.id)
       .where("active", "==", true)
       .get();
+  await ensurePublicBusy([
+    host.id,
+    ...events.docs.flatMap((event) => event.data().teamHostUids || []),
+  ]);
   return {
     host: {
       id: host.id,
@@ -1571,7 +1755,12 @@ export const schedulerPublicPage = wrap(async (r) => {
       slug: h.slug,
       timezone: h.timezone,
     },
-    events: events.docs.map(publicEvent),
+    events: await Promise.all(
+      events.docs.map(async (doc) => ({
+        ...publicEvent(doc),
+        hostContacts: await publicHostContacts(doc.data()),
+      })),
+    ),
   };
 });
 export const schedulerPublicEvent = wrap(async (r) => {
@@ -1583,6 +1772,7 @@ export const schedulerPublicEvent = wrap(async (r) => {
   if (!h.exists) throw new HttpsError("not-found", "Host unavailable.");
   await requireHost(h.id);
   const p = h.data();
+  await ensurePublicBusy([h.id, ...(s.data().teamHostUids || [])]);
   return {
     host: {
       id: h.id,
@@ -1591,7 +1781,9 @@ export const schedulerPublicEvent = wrap(async (r) => {
       slug: p.slug,
       timezone: p.timezone,
     },
-    events: [publicEvent(s)],
+    events: [
+      { ...publicEvent(s), hostContacts: await publicHostContacts(s.data()) },
+    ],
   };
 });
 async function context(
@@ -1942,7 +2134,12 @@ async function book(r, reschedule = false) {
       "permission-denied",
       "This meeting already has assigned attendees. Sign in to My meetings.",
     );
-  const attendee = await assertBookingAudience(ev.data(), r);
+  // manageAllowed already authenticated the booking's host/organizer above.
+  const staffReschedule = Boolean(old && r.auth?.uid &&
+    (r.auth.uid === old.ownerId || r.auth.uid === old.organizerId));
+  const attendee = staffReschedule
+    ? { uid: old.attendeeUid || null, email: old.attendeeEmail }
+    : await assertBookingAudience(ev.data(), r);
   if (
     old &&
     ev.data().audience === "registered" &&
@@ -2067,6 +2264,7 @@ async function book(r, reschedule = false) {
     eventId,
     eventTitle: event.title,
     eventDescription: event.description || "",
+    ...eventAttendeeContent(event, c.hostId),
     hostName: c.host.name,
     hostEmail: c.host.email,
     timezone: c.host.timezone,
@@ -2192,6 +2390,10 @@ async function book(r, reschedule = false) {
         { merge: true },
       );
     tx.set(ref, data);
+    const busyProjection = publicBusy(data);
+    if (busyProjection)
+      tx.set(collection("public_busy").doc(id), busyProjection);
+    else tx.delete(collection("public_busy").doc(id));
     tx.create(collection("jobs").doc(`${id}_${data.revision}`), {
       bookingId: id,
       revision: data.revision,
@@ -2229,9 +2431,30 @@ export const schedulerCancel = wrap(async (r) => {
         "failed-precondition",
         "The cancellation window has closed. Contact the host.",
       );
+    const cancelledByHost =
+      !!r.auth?.uid &&
+      (r.auth.uid === b.ownerId || r.auth.uid === b.organizerId);
+    const cancellationReason = text(r.data.reason, 2000);
+    if (cancelledByHost && !cancellationReason)
+      bad("Enter a cancellation reason to notify the attendee.");
+    const cancelledAt = Date.now();
     const revision = b.revision + 1;
+    tx.create(collection("audit").doc(), {
+      action: "booking-cancelled",
+      bookingId: ref.id,
+      actor: r.auth?.uid || "attendee-link",
+      at: cancelledAt,
+      reason: cancellationReason,
+      originalStartAt: b.startAt,
+      cancelledByHost,
+    });
+    tx.delete(collection("public_busy").doc(ref.id));
     tx.update(ref, {
       status: "cancelled",
+      cancellationReason,
+      cancelledByHost,
+      cancelledAt,
+      cancelledBy: r.auth?.uid || "attendee-link",
       revision,
       syncStatus: "pending",
       updatedAt: Date.now(),
@@ -2425,7 +2648,8 @@ async function bookingEmailSettings(b) {
 }
 async function mail(b, id, kind) {
   const settings = await bookingEmailSettings(b);
-  if (!settings.enabled) return;
+  const hostCancellation = kind === "cancel" && b.cancelledByHost;
+  if (!settings.enabled && !hostCancellation) return;
   const staff = hostRecipients(b);
   if (b.organizerId && !b.organizerEmail && b.organizerId !== b.ownerId) {
     const organizer = await collection("hosts").doc(b.organizerId).get();
@@ -2474,7 +2698,11 @@ async function mail(b, id, kind) {
         !person.staff && state === "declined" && kind !== "cancel"
           ? "declined"
           : kind;
-    if (!emailAllowed(settings, effectiveKind, person.staff)) continue;
+    if (
+      !(hostCancellation && !person.staff) &&
+      !emailAllowed(settings, effectiveKind, person.staff)
+    )
+      continue;
     const title =
       kind === "cancel"
         ? "Meeting cancelled"
@@ -2755,6 +2983,8 @@ export const schedulerSyncBooking = onDocumentCreated(
       await event.data.ref.update({ attempts: FieldValue.increment(1) });
       // Older jobs never create stale events. Cleanup is still safe for old IDs.
       try {
+        if (job.action === "cancel" && b.revision === job.revision)
+          await mail(b, ref.id, "cancel");
         await removeExternal(b.ownerId, job.oldIds);
         if (b.revision !== job.revision) {
           await removeExternal(b.ownerId, job.partialIds || {});
@@ -2845,6 +3075,15 @@ export const schedulerRetrySync = wrap(async (r) => {
 export const schedulerReminders = onSchedule(
   { schedule: "every 5 minutes", region, secrets, maxInstances: 1 },
   async () => {
+    const expiredBusy = await collection("public_busy")
+      .where("expiresAt", "<", Date.now() - 86400000)
+      .limit(400)
+      .get();
+    if (!expiredBusy.empty) {
+      const cleanup = db.batch();
+      expiredBusy.docs.forEach((doc) => cleanup.delete(doc.ref));
+      await cleanup.commit();
+    }
     const now = Date.now(),
       s = await collection("bookings")
         .where("status", "==", "confirmed")

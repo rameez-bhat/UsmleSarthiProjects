@@ -1,3 +1,5 @@
+import { PlaceholderHelp } from "./PlaceholderHelp";
+import { AttendeeEmailEditor } from "./AttendeeEmailEditor";
 import { mergeScheduleDrafts } from "../schedule-blocks";
 import React, { useCallback, useEffect, useState } from "react";
 import { collection, getDocs, query, where } from "firebase/firestore";
@@ -112,6 +114,12 @@ export function SharedHostSchedules({ profile }) {
   );
 }
 function OwnSlotEditor({ event, uid, profile, close, saved }) {
+  const [hostDescription, setHostDescription] = useState(
+    event.hostDescriptions?.[uid] || "",
+  );
+  const [emailContent, setEmailContent] = useState(
+    event.hostEmailContents?.[uid] || "",
+  );
   const [slots, setSlots] = useState(event.hostSlots || []),
     [draft, setDraft] = useState(null);
   const [busy, setBusy] = useState(false),
@@ -130,7 +138,16 @@ function OwnSlotEditor({ event, uid, profile, close, saved }) {
           event.duration,
         );
       setBusy(true);
-      await api("SaveOwnSlots", { eventId: event.eventId, hostSlots: values });
+      await api("SaveOwnSlots", {
+        eventId: event.eventId,
+        hostDescription,
+        emailContent,
+        hostSlots: values,
+        timezone:
+          draft?.timezone ||
+          event.hostScheduleTimezones?.[uid] ||
+          profile.timezone,
+      });
       saved();
     } catch (problem) {
       setError(problem.message);
@@ -166,8 +183,26 @@ function OwnSlotEditor({ event, uid, profile, close, saved }) {
             save();
           }}
         >
+          <label>
+            Your description for this meeting
+            <textarea
+              rows={4}
+              maxLength={2000}
+              value={hostDescription}
+              onChange={(e) => setHostDescription(e.target.value)}
+            />
+          </label>
+          <PlaceholderHelp />
+          <AttendeeEmailEditor
+            value={emailContent}
+            onChange={setEmailContent}
+            inherited={event.attendeeEmailContent}
+            hostName={profile.name}
+            eventTitle={event.title}
+          />
           <HostSlotEditor
             hostUids={[uid]}
+            hostTimezones={event.hostScheduleTimezones}
             value={slots}
             onChange={setSlots}
             duration={event.duration}

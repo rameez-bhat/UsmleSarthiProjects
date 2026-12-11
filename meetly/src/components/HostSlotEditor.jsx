@@ -1,14 +1,16 @@
+import { savedHostTimezone } from "../host-schedule-display";
 import { SavedSlotsCalendar } from "./SavedSlotsCalendar";
 import { loadHostAvailability } from "../host-availability-direct";
 import { HostScheduleOptions } from "./HostScheduleOptions";
 import React, { useState, useEffect } from "react";
-import { live } from "../firebase";
+import { live, api } from "../firebase";
 import { selectedUsersDirect } from "../user-search-direct";
 export function HostSlotEditor({
   hostUids,
   value,
   onChange,
   timezone,
+  hostTimezones = {},
   organizer,
   duration = 30,
   onDraftChange,
@@ -26,11 +28,30 @@ export function HostSlotEditor({
     .filter(({ slot }) => slot.date === activeDate);
   const [hosts, setHosts] = useState({});
   const [availability, setAvailability] = useState({});
+  const [calendarStatus, setCalendarStatus] = useState({});
+  const [calendarError, setCalendarError] = useState("");
   const key = JSON.stringify(hostUids);
   useEffect(() => {
     let active = true;
     setAvailability({});
+    setCalendarStatus({});
+    setCalendarError("");
     if (live && hostUids.length) {
+      api("HostCalendarStatus", { uids: hostUids })
+        .then((data) => {
+          if (active)
+            setCalendarStatus(
+              Object.fromEntries(
+                data.hosts.map((host) => [host.uid, host.connected]),
+              ),
+            );
+        })
+        .catch((error) => {
+          if (active)
+            setCalendarError(
+              error.message || "Unable to check Google Calendar connections.",
+            );
+        });
       loadHostAvailability(hostUids)
         .then((rows) => {
           if (active) setAvailability(rows);
@@ -73,6 +94,21 @@ export function HostSlotEditor({
             />
             <div className="saved-slots-day">
               <h4>Times on {activeDate}</h4>
+              <button
+                type="button"
+                className="secondary"
+                aria-label={`Remove all slots for ${activeDate}`}
+                onClick={() => {
+                  onChange(value.filter((slot) => slot.date !== activeDate));
+                  setShowAllSaved(false);
+                }}
+              >
+                Remove all slots for this date ({savedRows.length})
+              </button>
+              <p className="small-text">
+                Removes this date’s saved times from the hosts shown here. Save
+                your changes to apply. Existing bookings stay unchanged.
+              </p>
               {(showAllSaved ? savedRows : savedRows.slice(0, 8)).map(
                 ({ slot, index }) => {
                   const update = (field, next) => {
@@ -188,20 +224,40 @@ export function HostSlotEditor({
               manage their own slots for this meeting
             </label>
           )}
-          <HostScheduleOptions
-            key={uid}
-            uid={uid}
-            name={
-              uid === organizer?.uid
-                ? `${organizer.name || "Organizer"} (Organizer)`
-                : hosts[uid]?.name || hosts[uid]?.email || "Host"
-            }
-            timezone={timezone}
-            duration={duration}
-            availability={availability[uid]}
-            value={value}
-            onDraftChange={onDraftChange}
-          />
+          {live && calendarStatus[uid] !== true ? (
+            <p
+              role={
+                calendarStatus[uid] === false || calendarError
+                  ? "alert"
+                  : "status"
+              }
+            >
+              {calendarError ||
+                (calendarStatus[uid] === false
+                  ? `${uid === organizer?.uid ? organizer.name || "Organizer" : hosts[uid]?.name || hosts[uid]?.email || "This host"}: please connect your Google Calendar to SAMAY in Integrations first. Only then can you add slots.`
+                  : "Checking Google Calendar connection…")}
+            </p>
+          ) : (
+            <HostScheduleOptions
+              key={uid}
+              uid={uid}
+              name={
+                uid === organizer?.uid
+                  ? `${organizer.name || "Organizer"} (Organizer)`
+                  : hosts[uid]?.name || hosts[uid]?.email || "Host"
+              }
+              timezone={savedHostTimezone(
+                uid,
+                hostTimezones,
+                value,
+                availability[uid]?.timezone || timezone,
+              )}
+              duration={duration}
+              availability={availability[uid]}
+              value={value}
+              onDraftChange={onDraftChange}
+            />
+          )}
         </div>
       ))}
     </div>

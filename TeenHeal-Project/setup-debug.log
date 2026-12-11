@@ -1,0 +1,13 @@
++ set -euo pipefail
+++ dirname setup.sh
++ cd .
++ PHP_BIN=php
++ DB_NAME=teenheal
++ DB_USER=root
++ DB_PASSWORD=
++ DB_HOST=127.0.0.1:3306
++ SITE_URL=http://localhost:8000
++ '[' -e wordpress/wp-config.php ']'
++ echo 'Existing installation detected; refusing to overwrite.'
+Existing installation detected; refusing to overwrite.
++ exit 1

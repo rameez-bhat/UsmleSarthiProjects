@@ -1,3 +1,4 @@
+import { renderAttendeeMessage } from "../../shared/attendee-email-content";
 import { BookingQuestion } from "./QuestionFields";
 import { CalendarHostTimes } from "./CalendarHostTimes";
 import React, { useState, useEffect, useRef } from "react";
@@ -35,13 +36,14 @@ export function HostChoiceBooking({
   const [ready, setReady] = useState(false);
   const [version, setVersion] = useState(0);
   const [zone, setZone] = useState(
-    Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    data.reschedule?.attendeeTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
   );
   const [requestId, setRequestId] = useState(createUUID);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
+    let unsubscribe;
     setReady(false);
     setSelected(null);
     setError("");
@@ -78,6 +80,33 @@ export function HostChoiceBooking({
             Array.isArray(values.hosts) ? values.hosts : [...fallback.values()],
           );
           setDiagnostics(null);
+          unsubscribe = values.subscribe?.(
+            (next) => {
+              if (!active) return;
+              const visible = data.reschedule
+                ? next.slots.filter(
+                    (s) => s.hostUid === data.reschedule.ownerId,
+                  )
+                : next.slots;
+              setSlots(visible);
+              setSelected((old) =>
+                old &&
+                visible.some(
+                  (s) => s.hostUid === old.hostUid && s.start === old.start,
+                )
+                  ? old
+                  : null,
+              );
+            },
+            () => {
+              if (active) {
+                setSlots([]);
+                setError(
+                  "Unable to refresh booked times. Please refresh available times.",
+                );
+              }
+            },
+          );
         }
       })
       .catch((err) => {
@@ -88,9 +117,30 @@ export function HostChoiceBooking({
       });
     return () => {
       active = false;
+      unsubscribe?.();
       selectionRequest.current += 1;
     };
   }, [event.id, version, requestMonth]);
+  const hostBookingSummary = (uid, fallback) => {
+    const contact = event.hostContacts?.[uid] || {};
+    const name =
+      contact.name ||
+      hostInfo.find((host) => host.uid === uid)?.name ||
+      fallback ||
+      "Host";
+    return `You are booking ${event.title} with ${name}${contact.email ? ` (${contact.email})` : ""}.`;
+  };
+  const descriptionFor = (template, uid) => {
+    const contact = event.hostContacts?.[uid] || {};
+    const values = { event_name: event.title };
+    if (contact.name) values.host_name = contact.name;
+    if (contact.email) values.host_email = contact.email;
+    if (authUser?.displayName) values.student_name = authUser.displayName;
+    if (authUser?.email) values.student_email = authUser.email;
+    if (selected)
+      values.meeting_time = `${fmt(selected.start, zone, { year: "numeric" })} ${time(selected.start, zone)} · ${zone}`;
+    return renderAttendeeMessage(template, values);
+  };
   const selectSlot = async (slot) => {
     const request = ++selectionRequest.current;
     setSelected(null);
@@ -136,9 +186,18 @@ export function HostChoiceBooking({
   };
   return (
     <section className="team-booking-page">
-      <span className="eyebrow">CHOOSE YOUR HOST AND TIME</span>
+      <span className="eyebrow">{data.reschedule ? "RESCHEDULE ATTENDEE" : "CHOOSE YOUR HOST AND TIME"}</span>
+      {data.reschedule && (
+        <p className="info-banner">
+          Rescheduling {data.reschedule.attendeeName} ({data.reschedule.attendeeEmail}).
+          Choose another available time with {data.reschedule.hostName || "the same host"}.
+          Their current booking stays reserved until you confirm the new time.
+        </p>
+      )}
       <h1>{event.title}</h1>
-      <p>{event.description}</p>
+      <p className="booking-detail-note">
+        {descriptionFor(event.description, selected?.hostUid || chosenHost)}
+      </p>
       <p>
         {event.duration} minutes ·{" "}
         {event.audience === "registered"
@@ -258,9 +317,18 @@ export function HostChoiceBooking({
             <div className="info-banner">
               <p>
                 {hostInfo.some((host) => host.uid === chosenHost)
-                  ? `You are booking ${event.title} with ${hostInfo.find((host) => host.uid === chosenHost)?.name}.`
+                  ? hostBookingSummary(chosenHost)
                   : "This host is not available for this event."}
               </p>
+              {event.hostDescriptions?.[chosenHost] && (
+                <p className="booking-detail-note">
+                  <strong>Description:</strong>{" "}
+                  {descriptionFor(
+                    event.hostDescriptions[chosenHost],
+                    chosenHost,
+                  )}
+                </p>
+              )}
               <button
                 type="button"
                 className="secondary"
@@ -349,8 +417,19 @@ export function HostChoiceBooking({
         <>
           <h2>Your booking details</h2>
           <p className="info-banner team-booking-confirmation" role="status">
-            <strong>You are booking with {selected.hostName}.</strong>
+            <strong>
+              {hostBookingSummary(selected.hostUid, selected.hostName)}
+            </strong>
           </p>
+          {event.hostDescriptions?.[selected.hostUid] && (
+            <p className="booking-detail-note">
+              <strong>Description:</strong>{" "}
+              {descriptionFor(
+                event.hostDescriptions[selected.hostUid],
+                selected.hostUid,
+              )}
+            </p>
+          )}
           <p>
             {fmt(selected.start, zone, {
               year: "numeric",
@@ -373,10 +452,10 @@ export function HostChoiceBooking({
                       hostUid: selected.hostUid,
                       startAt: selected.start,
                       name: form.get("name"),
-                      email:
+                      email: data.reschedule?.attendeeEmail || (
                         event.audience === "registered"
                           ? authUser.email
-                          : form.get("email"),
+                          : form.get("email")),
                       notes: form.get("notes"),
                       answers: (event.questions || []).map(
                         (_, i) => form.get(`answer_${i}`) || "",
@@ -440,7 +519,7 @@ export function HostChoiceBooking({
               <button className="primary" disabled={submitting}>
                 {submitting
                   ? "Confirming…"
-                  : `Confirm booking with ${selected.hostName}`}
+                  : data.reschedule ? "Confirm reschedule" : `Confirm booking with ${selected.hostName}`}
               </button>
             </form>
           )}

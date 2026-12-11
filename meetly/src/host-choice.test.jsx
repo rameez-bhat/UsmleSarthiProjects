@@ -19,8 +19,11 @@ test("same-instant host choices stay distinct and confirmation books the named h
   render(
     <HostChoiceBooking
       event={{
+        schedulingMode: "host-slots",
         id: "team",
         title: "Mock interview",
+        hostContacts: { "host-b": { name: "Dr B", email: "drb@example.com" } },
+        hostDescriptions: { "host-b": "Prepare your CV" },
         duration: 30,
         audience: "anyone",
         questions: [],
@@ -36,7 +39,9 @@ test("same-instant host choices stay distinct and confirmation books the named h
   expect(
     screen.queryByRole("region", { name: "Choose a host for this event" }),
   ).toBeNull();
-  await screen.findByText("You are booking with Dr B.");
+  await screen.findByText(
+    "You are booking Mock interview with Dr B (drb@example.com).",
+  );
   fireEvent.change(screen.getByLabelText("Your name"), {
     target: { value: "Guest" },
   });
@@ -59,6 +64,7 @@ test("registered team meetings require login before exposing the booking form", 
   render(
     <HostChoiceBooking
       event={{
+        schedulingMode: "host-slots",
         id: "team",
         title: "Team",
         duration: 30,
@@ -86,6 +92,7 @@ test("organizer remains visible when other hosts have availability", async () =>
   render(
     <HostChoiceBooking
       event={{
+        schedulingMode: "host-slots",
         id: "team",
         ownerId: "shafi",
         title: "Team",
@@ -119,6 +126,7 @@ test("event-specific host link preselects a host without showing other hosts' ti
   render(
     <HostChoiceBooking
       event={{
+        schedulingMode: "host-slots",
         id: "topic",
         title: "Mock Interview",
         eventKind: "group",
@@ -154,6 +162,7 @@ test("only a Group event shows the topic host directory before the calendar", as
   render(
     <HostChoiceBooking
       event={{
+        schedulingMode: "host-slots",
         id: "topic",
         eventKind: "group",
         title: "Topic",

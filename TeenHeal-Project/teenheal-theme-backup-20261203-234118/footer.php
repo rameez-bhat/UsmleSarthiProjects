@@ -1,0 +1,1 @@
+<footer><div class="wrap"><strong>TeenHeal</strong><p>Teen Health Education and Awareness for Life · Phoenix, Arizona</p><a href="<?php echo esc_url(th_link('contact')); ?>">Contact us</a> · <a href="<?php echo esc_url(th_link('volunteering')); ?>">Volunteer</a></div></footer><?php wp_footer(); ?></body></html>

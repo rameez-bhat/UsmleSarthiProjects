@@ -19,6 +19,7 @@ export function AdminAccountManager() {
   const [profile, setProfile] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [verifyUid, setVerifyUid] = useState(null);
   const act = async (fn) => {
     setBusy(true);
     setMessage("");
@@ -182,6 +183,56 @@ export function AdminAccountManager() {
           <h3>
             Managing {account.name} ({account.email})
           </h3>
+          <button
+            type="button"
+            className="secondary"
+            disabled={busy || account.verifiedByAdmin}
+            onClick={() => setVerifyUid(account.uid)}
+          >
+            {account.verifiedByAdmin ? "Email verified" : "Verify email"}
+          </button>
+          {verifyUid === account.uid && (
+            <section
+              role="alertdialog"
+              aria-label="Confirm email verification"
+              className="info-banner"
+            >
+              <p>
+                Mark {account.email} as verified? Confirm that this email
+                belongs to the selected user. This updates their shared Firebase
+                account across all sites.
+              </p>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() =>
+                  act(async () => {
+                    await api("AdminVerifyEmail", { uid: account.uid });
+                    setAccount((current) =>
+                      current?.uid === account.uid
+                        ? { ...current, verifiedByAdmin: true }
+                        : current,
+                    );
+                    setVerifyUid(null);
+                    setMessage(
+                      "Email verified. Ask the user to sign out and sign in again.",
+                    );
+                  })
+                }
+              >
+                Confirm verification
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => setVerifyUid(null)}
+              >
+                Cancel
+              </button>
+            </section>
+          )}
           <button
             type="button"
             className="secondary"

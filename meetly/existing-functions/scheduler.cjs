@@ -41,14 +41,17 @@ __export(index_exports, {
   schedulerAccess: () => schedulerAccess,
   schedulerAdminBookings: () => schedulerAdminBookings,
   schedulerAdminLogin: () => schedulerAdminLogin,
+  schedulerAdminVerifyEmail: () => schedulerAdminVerifyEmail,
   schedulerAttendeeDetails: () => schedulerAttendeeDetails,
   schedulerBook: () => schedulerBook,
+  schedulerBookingBusy: () => schedulerBookingBusy,
   schedulerCancel: () => schedulerCancel,
   schedulerConnect: () => schedulerConnect,
   schedulerDeleteEvent: () => schedulerDeleteEvent,
   schedulerDisconnect: () => schedulerDisconnect,
   schedulerDispatchMail: () => schedulerDispatchMail,
   schedulerGetBooking: () => schedulerGetBooking,
+  schedulerHostCalendarStatus: () => schedulerHostCalendarStatus,
   schedulerJoinMeeting: () => schedulerJoinMeeting,
   schedulerMeetingEmails: () => schedulerMeetingEmails,
   schedulerMyMeetings: () => schedulerMyMeetings,
@@ -74,6 +77,55 @@ __export(index_exports, {
   schedulerWorkspace: () => schedulerWorkspace,
 });
 module.exports = __toCommonJS(index_exports);
+
+// functions/public-busy.js
+var import_luxon = require("luxon");
+function publicBusy(booking, now = Date.now()) {
+  if (
+    !booking ||
+    booking.status !== "confirmed" ||
+    !booking.ownerId ||
+    !Number.isFinite(booking.startAt) ||
+    !Number.isFinite(booking.endAt)
+  )
+    return null;
+  const expiresAt = Math.max(
+    booking.lockEnd || booking.endAt,
+    import_luxon.DateTime.fromMillis(booking.startAt, {
+      zone: booking.timezone || "UTC",
+    })
+      .endOf("day")
+      .toMillis(),
+  );
+  if (expiresAt <= now) return null;
+  return {
+    expiresAt,
+    hostUid: booking.ownerId,
+    timezone: booking.timezone || "UTC",
+    start: Number.isFinite(booking.lockStart)
+      ? booking.lockStart
+      : booking.startAt,
+    end: Number.isFinite(booking.lockEnd) ? booking.lockEnd : booking.endAt,
+    startAt: booking.startAt,
+    hostDate: import_luxon.DateTime.fromMillis(booking.startAt, {
+      zone: booking.timezone || "UTC",
+    }).toISODate(),
+  };
+}
+
+// shared/attendee-email-content.js
+function renderAttendeeMessage(template, values) {
+  return String(template || "").replace(/\{\{([a-z_]+)\}\}/g, (match, key2) =>
+    Object.hasOwn(values, key2) ? String(values[key2] || "") : match,
+  );
+}
+function eventAttendeeContent(event, uid) {
+  return {
+    hostDescription: event.hostDescriptions?.[uid] || "",
+    attendeeEmailContent:
+      event.hostEmailContents?.[uid] || event.attendeeEmailContent || "",
+  };
+}
 
 // functions/booking-settings.js
 var import_node_util = require("node:util");
@@ -312,10 +364,12 @@ ${link || ""}`,
     person.response !== "invited";
   const button = (url, label) =>
     `<a href="${safeLink(url)}" style="display:inline-block;margin:8px 8px 8px 0;padding:13px 20px;border-radius:8px;background:#176b57;color:#fff;text-decoration:none;font-weight:bold">${label}</a>`;
-  const intro = person.staff
+  const defaultIntro = person.staff
     ? "Here are the latest meeting and attendee details."
     : cancelled
-      ? "Your meeting has been cancelled."
+      ? b.cancelledByHost
+        ? "Your booking has been cancelled by the host."
+        : "Your meeting has been cancelled."
       : person.response === "declined"
         ? "Your invitation has been declined."
         : title === "Meeting reminder"
@@ -323,15 +377,64 @@ ${link || ""}`,
           : title === "Booking rescheduled"
             ? "Your meeting has been rescheduled."
             : "Thanks for booking the meeting! We look forward to meeting you.";
-  const description = String(b.eventDescription || "").trim();
+  const customAllowed =
+    !person.staff &&
+    !cancelled &&
+    person.response !== "declined" &&
+    person.response !== "invited" &&
+    title !== "Meeting reminder";
+  const placeholders = {
+    student_name: person.staff
+      ? b.attendeeName || "Attendees"
+      : person.name || ownParticipant?.name || b.attendeeName || "Student",
+    student_email: person.staff
+      ? b.attendeeEmail || ""
+      : person.email || ownParticipant?.email || b.attendeeEmail || "",
+    host_name: b.hostName || "",
+    host_email: b.hostEmail || "",
+    event_name: b.eventTitle || "",
+    meeting_time: time,
+    meeting_link: canJoin ? link || "" : "",
+  };
+  const intro =
+    customAllowed && b.attendeeEmailContent
+      ? renderAttendeeMessage(b.attendeeEmailContent, placeholders)
+      : defaultIntro;
+  const hostDescription = renderAttendeeMessage(
+    b.hostDescription || "",
+    placeholders,
+  ).trim();
+  const hostDescriptionHtml = hostDescription
+    ? `<h3 style="margin:24px 0 10px;font-size:16px">About your host\u2019s meeting</h3><p style="white-space:pre-wrap;line-height:1.7">${escape(hostDescription)}</p>`
+    : "";
+  const cancellationReason = cancelled
+    ? String(b.cancellationReason || "").trim()
+    : "";
+  const cancellationHtml = cancellationReason
+    ? `<h3>Cancellation reason</h3><p style="white-space:pre-wrap;line-height:1.7">${escape(cancellationReason)}</p>`
+    : "";
+  const description = renderAttendeeMessage(
+    b.eventDescription || "",
+    placeholders,
+  ).trim();
   const descriptionHtml = description
     ? `<h3 style="margin:24px 0 10px;font-size:16px">About this meeting</h3><p style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7">${escape(description)}</p>`
     : "";
   const text2 = `${title}
-${intro}
+${intro}${
+    cancellationReason
+      ? `
+Cancellation reason: ${cancellationReason}`
+      : ""
+  }
 Meeting Name: ${b.eventTitle}
 Meeting With: ${b.hostName}
 Time: ${time}${
+    hostDescription
+      ? `
+Host description: ${hostDescription}`
+      : ""
+  }${
     description
       ? `
 Meeting description: ${description}`
@@ -365,7 +468,7 @@ Add to Google Calendar: ${calendar.href}`
 
 Thanks & Regards,
 USMLE Sarthi Team`;
-  const html = `<!doctype html><html><body style="margin:0;background:#f3f7f5;font-family:Arial,sans-serif;color:#203b32"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td style="padding:24px 12px"><table role="presentation" style="max-width:600px;width:100%;margin:auto;background:#fff;border-radius:16px" cellspacing="0" cellpadding="0"><tr><td style="padding:28px;background:#176b57;color:#fff;border-radius:16px 16px 0 0"><span style="font-size:13px;letter-spacing:3px">SAMAY</span><h1 style="font-size:25px;margin:14px 0 0">${escape(title)}</h1></td></tr><tr><td style="padding:28px"><p>Hello ${escape(person.name || (person.staff ? b.hostName : b.attendeeName) || "there")},</p><p style="line-height:1.7">${escape(intro)}</p><table role="presentation" style="width:100%">${row("Meeting Name", b.eventTitle)}${row("Meeting With", b.hostName)}${row("Time", time)}</table>${descriptionHtml}${attendees}${ownAnswersHtml}${canJoin && link && !safeLink(link) ? `<p style="white-space:pre-wrap;line-height:1.7">${escape(link)}</p>` : ""}<div>${canJoin && safeLink(link) ? button(link, "Join meeting") : ""}${button(managementUrl, "View meeting details")}${canJoin ? button(calendar.href, "&#128197; Add to Google Calendar") : ""}</div><p style="margin-top:28px;line-height:1.7">Thanks &amp; Regards,<br><strong>USMLE Sarthi Team</strong></p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f7f5;font-family:Arial,sans-serif;color:#203b32"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td style="padding:24px 12px"><table role="presentation" style="max-width:600px;width:100%;margin:auto;background:#fff;border-radius:16px" cellspacing="0" cellpadding="0"><tr><td style="padding:28px;background:#176b57;color:#fff;border-radius:16px 16px 0 0"><span style="font-size:13px;letter-spacing:3px">SAMAY</span><h1 style="font-size:25px;margin:14px 0 0">${escape(title)}</h1></td></tr><tr><td style="padding:28px"><p>Hello ${escape(person.name || (person.staff ? b.hostName : b.attendeeName) || "there")},</p><p style="white-space:pre-wrap;line-height:1.7">${escape(intro)}</p>${cancellationHtml}<table role="presentation" style="width:100%">${row("Meeting Name", b.eventTitle)}${row("Meeting With", b.hostName)}${row("Time", time)}</table>${descriptionHtml}${hostDescriptionHtml}${attendees}${ownAnswersHtml}${canJoin && link && !safeLink(link) ? `<p style="white-space:pre-wrap;line-height:1.7">${escape(link)}</p>` : ""}<div>${canJoin && safeLink(link) ? button(link, "Join meeting") : ""}${button(managementUrl, "View meeting details")}${canJoin ? button(calendar.href, "&#128197; Add to Google Calendar") : ""}</div><p style="margin-top:28px;line-height:1.7">Thanks &amp; Regards,<br><strong>USMLE Sarthi Team</strong></p></td></tr></table></td></tr></table></body></html>`;
   return { text: text2, html };
 }
 
@@ -424,9 +527,19 @@ function hostAssignment(eventId, event, uid) {
     hostUid: uid,
     ownerId: event.ownerId,
     title: event.title,
+    attendeeEmailContent: event.attendeeEmailContent || "",
+    hostDescriptions: event.hostDescriptions?.[uid]
+      ? { [uid]: event.hostDescriptions[uid] }
+      : {},
+    hostEmailContents: event.hostEmailContents?.[uid]
+      ? { [uid]: event.hostEmailContents[uid] }
+      : {},
     duration: event.duration,
     active: event.active,
     schedulingMode: event.schedulingMode,
+    hostScheduleTimezones: event.hostScheduleTimezones?.[uid]
+      ? { [uid]: event.hostScheduleTimezones[uid] }
+      : {},
     hostSlots: (event.hostSlots || []).filter((slot) => slot.hostUid === uid),
     updatedAt: Date.now(),
   };
@@ -536,9 +649,9 @@ function eventForHost(event, uid) {
 }
 
 // functions/host-availability.js
-var import_luxon = require("luxon");
+var import_luxon2 = require("luxon");
 function fitsHostAvailability(slot, host, duration) {
-  const start = import_luxon.DateTime.fromMillis(slot.startAt, {
+  const start = import_luxon2.DateTime.fromMillis(slot.startAt, {
     zone: host.timezone || "UTC",
   });
   const end = start.plus({ minutes: duration });
@@ -547,10 +660,10 @@ function fitsHostAvailability(slot, host, duration) {
   const ranges =
     host.overrides?.[date] ?? host.schedule?.[String(start.weekday)] ?? [];
   return ranges.some((range) => {
-    const open = import_luxon.DateTime.fromISO(`${date}T${range.start}`, {
+    const open = import_luxon2.DateTime.fromISO(`${date}T${range.start}`, {
       zone: host.timezone || "UTC",
     });
-    let close = import_luxon.DateTime.fromISO(`${date}T${range.end}`, {
+    let close = import_luxon2.DateTime.fromISO(`${date}T${range.end}`, {
       zone: host.timezone || "UTC",
     });
     if (range.end === "00:00") close = close.plus({ days: 1 });
@@ -624,16 +737,16 @@ function googleConnectionError(hosts) {
   return missing
     .map(
       (host) =>
-        `${host.name || "Host"}: please connect your Google account to SAMAY in Integrations before this event can be saved.`,
+        `${host.name || "Host"}: please connect your Google Calendar to SAMAY in Integrations first. Only then can you add slots or save this event.`,
     )
     .join("\n");
 }
 
 // functions/month-availability.js
-var import_luxon3 = require("luxon");
+var import_luxon4 = require("luxon");
 
 // functions/scheduling.js
-var import_luxon2 = require("luxon");
+var import_luxon3 = require("luxon");
 var defaultSchedule = () =>
   Object.fromEntries(
     Array.from({ length: 7 }, (_, i) => [
@@ -666,7 +779,7 @@ function validateSchedule(schedule, overrides = {}) {
     Object.keys(overrides).length > 180 ||
     !Object.entries(overrides).every(
       ([d, r]) =>
-        import_luxon2.DateTime.fromISO(d).isValid &&
+        import_luxon3.DateTime.fromISO(d).isValid &&
         /^\d{4}-\d{2}-\d{2}$/.test(d) &&
         intervals(r),
     )
@@ -674,14 +787,14 @@ function validateSchedule(schedule, overrides = {}) {
     throw Error("Invalid date overrides.");
 }
 function slotsForDay({ date, host, event, busy = [], now = Date.now() }) {
-  const day = import_luxon2.DateTime.fromISO(date, { zone: host.timezone });
+  const day = import_luxon3.DateTime.fromISO(date, { zone: host.timezone });
   if (!day.isValid) return [];
   if (event.schedulingMode === "fixed") {
     const start = Number(event.fixedStartAt),
       end = start + event.duration * 6e4;
     if (
       !Number.isSafeInteger(start) ||
-      import_luxon2.DateTime.fromMillis(start, {
+      import_luxon3.DateTime.fromMillis(start, {
         zone: host.timezone,
       }).toISODate() !== date ||
       start < now + event.minNotice * 6e4
@@ -707,10 +820,10 @@ function slotsForDay({ date, host, event, busy = [], now = Date.now() }) {
   const before = event.bufferBefore * 6e4,
     after = event.bufferAfter * 6e4;
   for (const range of schedule) {
-    let start = import_luxon2.DateTime.fromISO(`${date}T${range.start}`, {
+    let start = import_luxon3.DateTime.fromISO(`${date}T${range.start}`, {
       zone: host.timezone,
     });
-    let end = import_luxon2.DateTime.fromISO(`${date}T${range.end}`, {
+    let end = import_luxon3.DateTime.fromISO(`${date}T${range.end}`, {
       zone: host.timezone,
     });
     if (range.end === "00:00") end = end.plus({ days: 1 });
@@ -735,7 +848,7 @@ function slotsForDay({ date, host, event, busy = [], now = Date.now() }) {
 }
 function lockDates(start, end) {
   const dates = [];
-  let d = import_luxon2.DateTime.fromMillis(start, { zone: "utc" }).startOf(
+  let d = import_luxon3.DateTime.fromMillis(start, { zone: "utc" }).startOf(
     "day",
   );
   while (d.toMillis() < end) {
@@ -754,7 +867,7 @@ function slotsForMonth({
   busy = [],
   now = Date.now(),
 }) {
-  const first = import_luxon3.DateTime.fromISO(`${month}-01`, {
+  const first = import_luxon4.DateTime.fromISO(`${month}-01`, {
     zone: host.timezone,
   });
   if (!first.isValid) return [];
@@ -767,7 +880,7 @@ function slotsForMonth({
     const date = first.plus({ days: offset }).toISODate();
     const bookedToday = existing.filter(
       (b) =>
-        import_luxon3.DateTime.fromMillis(b.startAt, {
+        import_luxon4.DateTime.fromMillis(b.startAt, {
           zone: host.timezone,
         }).toISODate() === date,
     ).length;
@@ -778,7 +891,7 @@ function slotsForMonth({
 }
 
 // functions/host-slots.js
-var import_luxon4 = require("luxon");
+var import_luxon5 = require("luxon");
 var import_https6 = require("firebase-functions/v2/https");
 function normalizeHostSlots(input, hostIds, profiles, event) {
   if (
@@ -801,7 +914,7 @@ function normalizeHostSlots(input, hostIds, profiles, event) {
       );
     const host = profiles.get(value.hostUid);
     const local = `${value.date}T${value.time}`;
-    const start = import_luxon4.DateTime.fromISO(local, {
+    const start = import_luxon5.DateTime.fromISO(local, {
       zone: value.timezone || host?.timezone || "UTC",
     });
     if (
@@ -826,12 +939,13 @@ function normalizeHostSlots(input, hostIds, profiles, event) {
       );
     seen.add(key2);
     return {
+      availabilityOverride: value.availabilityOverride === true,
       hostUid: value.hostUid,
       hostName: host.name,
       date: value.date,
       time: value.time,
       timezone: value.timezone || host.timezone,
-      hostDate: import_luxon4.DateTime.fromMillis(startAt, {
+      hostDate: import_luxon5.DateTime.fromMillis(startAt, {
         zone: host.timezone,
       }).toISODate(),
       startAt,
@@ -865,7 +979,7 @@ function availableHostSlots({
     .filter(
       (s) =>
         s.hostUid === hostId &&
-        import_luxon4.DateTime.fromMillis(s.startAt, {
+        import_luxon5.DateTime.fromMillis(s.startAt, {
           zone: host.timezone,
         }).toISODate() === date &&
         s.startAt > now &&
@@ -892,7 +1006,7 @@ function hostSlotGroups(event, profiles) {
   for (const slot of event.hostSlots || []) {
     const host = profiles.get(slot.hostUid);
     if (!host || !Number.isFinite(slot.startAt)) continue;
-    const date = import_luxon4.DateTime.fromMillis(slot.startAt, {
+    const date = import_luxon5.DateTime.fromMillis(slot.startAt, {
       zone: host.timezone,
     }).toISODate();
     const key2 = `${slot.hostUid}_${date}`;
@@ -1557,7 +1671,7 @@ function attendeeRoster(id, booking) {
 }
 
 // functions/event-policy.js
-var import_luxon5 = require("luxon");
+var import_luxon6 = require("luxon");
 var import_firestore3 = require("firebase-admin/firestore");
 var import_https13 = require("firebase-functions/v2/https");
 function applyEventPolicy(input, event, host, now = Date.now()) {
@@ -1598,7 +1712,7 @@ function applyEventPolicy(input, event, host, now = Date.now()) {
         "Choose the meeting date and start time.",
       );
     const local = `${input.meetingDate}T${input.meetingTime}`;
-    const start = import_luxon5.DateTime.fromISO(local, {
+    const start = import_luxon6.DateTime.fromISO(local, {
       zone: host.timezone,
     });
     if (!start.isValid || start.toFormat("yyyy-MM-dd'T'HH:mm") !== local)
@@ -1708,7 +1822,7 @@ var import_https14 = require("firebase-functions/v2/https");
 var import_firestore6 = require("firebase-functions/v2/firestore");
 var import_scheduler = require("firebase-functions/v2/scheduler");
 var import_firebase_functions = require("firebase-functions");
-var import_luxon6 = require("luxon");
+var import_luxon7 = require("luxon");
 
 // functions/zoom.js
 var cached;
@@ -2410,6 +2524,7 @@ function eventInput(v, uid) {
     eventKind: v.eventKind === "group" ? "group" : "individual",
     title: text(v.title, 80),
     description: text(v.description, 2e3),
+    attendeeEmailContent: text(v.attendeeEmailContent, 5e3),
     duration: Number(v.duration),
     minNotice: Number(v.minNotice ?? 120),
     horizonDays: Number(v.horizonDays ?? 60),
@@ -2491,6 +2606,36 @@ function eventInput(v, uid) {
     );
   return e;
 }
+var schedulerAdminVerifyEmail = wrap(async (r) => {
+  const actorUid = verified(r);
+  if (r.auth.token.samayAdminActor)
+    throw new import_https14.HttpsError(
+      "permission-denied",
+      "Exit the managed account first.",
+    );
+  await requireAdmin(actorUid);
+  const targetUid = safeId(r.data.uid);
+  const auth = (0, import_auth.getAuth)();
+  const target = await auth.getUser(targetUid);
+  if (target.disabled || !target.email)
+    throw new import_https14.HttpsError(
+      "failed-precondition",
+      "An active account with an email address is required.",
+    );
+  const audit = collection("audit").doc();
+  await audit.set({
+    action: "admin-email-verification",
+    actorUid,
+    targetUid,
+    email: target.email,
+    at: Date.now(),
+    status: "requested",
+  });
+  if (!target.emailVerified)
+    await auth.updateUser(targetUid, { emailVerified: true });
+  await audit.update({ status: "completed", completedAt: Date.now() });
+  return { uid: targetUid, email: target.email, emailVerified: true };
+});
 var schedulerAdminLogin = wrap(async (r) => {
   const actorUid = verified(r);
   return issueManagedLogin({
@@ -2503,6 +2648,18 @@ var schedulerAdminLogin = wrap(async (r) => {
   });
 });
 var schedulerAccess = wrap(async (r) => accessForUid(user(r)));
+var schedulerHostCalendarStatus = wrap(async (r) => {
+  const actor = await hostUser(r);
+  const uids = selectedUids(r.data.uids);
+  if (uids.some((uid) => uid !== actor)) await requireAdmin(actor);
+  const hosts = await Promise.all(
+    uids.map(async (uid) => {
+      const providers = await connections(uid);
+      return { uid, connected: providers.includes("google") };
+    }),
+  );
+  return { hosts };
+});
 var schedulerWorkspace = wrap(async (r) => {
   const uid = await hostUser(r);
   const [host, events, bookings, links, organized] = await Promise.all([
@@ -2596,7 +2753,7 @@ var schedulerSaveProfile = wrap(async (r) => {
   if (
     !/^[a-z0-9][a-z0-9-]{2,59}$/.test(slug) ||
     !text(v.name, 80) ||
-    !import_luxon6.DateTime.now().setZone(v.timezone).isValid
+    !import_luxon7.DateTime.now().setZone(v.timezone).isValid
   )
     bad(
       "Enter a name, a valid time zone and a link slug of 3\u201360 letters/numbers/hyphens.",
@@ -2839,7 +2996,7 @@ var schedulerJoinMeeting = calendarWrap(async (r) => {
             },
             person: { name, email, staff: false, response: "accepted" },
             title: "Meeting confirmed",
-            time: import_luxon6.DateTime.fromMillis(b.startAt, {
+            time: import_luxon7.DateTime.fromMillis(b.startAt, {
               zone: b.timezone || "UTC",
             }).toFormat("cccc, dd LLL yyyy \xB7 HH:mm ZZZZ"),
             managementUrl: `${origin()}/registration/${id}?token=${encodeURIComponent(token2)}`,
@@ -3004,6 +3161,27 @@ var schedulerSaveEvent = slotWrap(async (r) => {
   if (!hostSnapshot.exists) bad("Complete your profile first.");
   const organizer = hostSnapshot.data(),
     data = eventInput(r.data, uid);
+  const contentHostIds = [uid, ...(r.data.teamHostUids || [])];
+  for (const field of ["hostDescriptions", "hostEmailContents"])
+    data[field] = Object.fromEntries(
+      contentHostIds
+        .filter((hostUid) => typeof r.data[field]?.[hostUid] === "string")
+        .map((hostUid) => [
+          hostUid,
+          text(
+            r.data[field][hostUid],
+            field === "hostDescriptions" ? 2e3 : 5e3,
+          ),
+        ]),
+    );
+  data.hostScheduleTimezones = Object.fromEntries(
+    Object.entries(r.data.hostScheduleTimezones || {}).filter(
+      ([hostUid, zone]) =>
+        [uid, ...(r.data.teamHostUids || [])].includes(hostUid) &&
+        typeof zone === "string" &&
+        import_luxon7.DateTime.now().setZone(zone).isValid,
+    ),
+  );
   Object.assign(data, applyEventPolicy(r.data, data, organizer), {
     participantUids,
     assignmentMode: r.data.assignmentMode || "named",
@@ -3095,7 +3273,10 @@ var schedulerSaveEvent = slotWrap(async (r) => {
   const googleError = googleConnectionError(
     googleRequirements.filter(
       (_, i) =>
-        eventForHost(data, googleHostIds[i]).location === "google-meet" &&
+        (eventForHost(data, googleHostIds[i]).location === "google-meet" ||
+          (r.data.hostSlots || []).some(
+            (slot) => slot.hostUid === googleHostIds[i],
+          )) &&
         (data.eventKind !== "group" ||
           (isGroupHostEnabled(data, googleHostIds[i]) &&
             (r.data.hostSlots || []).some(
@@ -3151,6 +3332,7 @@ var schedulerSaveEvent = slotWrap(async (r) => {
     data.hostSlots = data.hostSlots.filter(
       (slot) =>
         !isGroupHostEnabled(data, slot.hostUid) ||
+        slot.availabilityOverride === true ||
         fitsHostAvailability(slot, profiles.get(slot.hostUid), data.duration),
     );
     if (
@@ -3322,7 +3504,7 @@ var schedulerSaveEvent = slotWrap(async (r) => {
             const busy = providerReady
               ? await busyForHost(hostUid, lockStart, lockEnd)
               : [];
-            const date = import_luxon6.DateTime.fromMillis(start, {
+            const date = import_luxon7.DateTime.fromMillis(start, {
               zone: host.timezone,
             }).toISODate();
             const hoursReady =
@@ -3426,7 +3608,7 @@ var schedulerSaveEvent = slotWrap(async (r) => {
               ) &&
               confirmed.filter(
                 (b) =>
-                  import_luxon6.DateTime.fromMillis(b.startAt, {
+                  import_luxon7.DateTime.fromMillis(b.startAt, {
                     zone: c.host.timezone,
                   }).toISODate() === c.date,
               ).length < data.dailyLimit,
@@ -3479,6 +3661,7 @@ var schedulerSaveEvent = slotWrap(async (r) => {
         eventId: id,
         eventTitle: data.title,
         eventDescription: data.description || "",
+        ...eventAttendeeContent(data, chosen.uid),
         hostName: chosen.host.name,
         hostEmail: chosen.host.email,
         timezone: organizer.timezone,
@@ -3510,6 +3693,24 @@ var schedulerSaveEvent = slotWrap(async (r) => {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
+      tx.set(collection("public_busy").doc(bookingRef.id), {
+        expiresAt: Math.max(
+          lockEnd,
+          import_luxon7.DateTime.fromMillis(start, {
+            zone: chosen.host.timezone || organizer.timezone || "UTC",
+          })
+            .endOf("day")
+            .toMillis(),
+        ),
+        hostUid: chosen.uid,
+        start: lockStart,
+        end: lockEnd,
+        startAt: start,
+        timezone: chosen.host.timezone || organizer.timezone || "UTC",
+        hostDate: import_luxon7.DateTime.fromMillis(start, {
+          zone: chosen.host.timezone || organizer.timezone || "UTC",
+        }).toISODate(),
+      });
       if (emailAllowed(data.notifications, "invitation"))
         for (const p of resolved)
           tx.create(
@@ -3523,7 +3724,7 @@ var schedulerSaveEvent = slotWrap(async (r) => {
               message: {
                 subject: `Invitation: ${data.title}`,
                 text: `You are invited to ${data.title} with ${chosen.host.name}.
-${import_luxon6.DateTime.fromMillis(start, { zone: organizer.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
+${import_luxon7.DateTime.fromMillis(start, { zone: organizer.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
 Accept or decline: ${origin()}/book/${organizer.slug}/${id}
 Joining details are shared after you accept.`,
               },
@@ -3548,7 +3749,7 @@ Joining details are shared after you accept.`,
                 subject: `${staff.uid === "host" ? "Meeting assigned to you" : "Meeting scheduled"}: ${data.title}`,
                 text: `${data.title}
 Assigned host: ${chosen.host.name}
-${import_luxon6.DateTime.fromMillis(start, { zone: organizer.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
+${import_luxon7.DateTime.fromMillis(start, { zone: organizer.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
 Invited users: ${resolved.map((p) => p.name).join(", ")}
 View invitations and bookings: ${origin()}/bookings`,
               },
@@ -3615,8 +3816,10 @@ var schedulerSaveOwnSlots = slotWrap(async (r) => {
         },
       )
     : [];
-  slots = slots.filter((slot) =>
-    fitsHostAvailability(slot, profile, event.duration),
+  slots = slots.filter(
+    (slot) =>
+      slot.availabilityOverride === true ||
+      fitsHostAvailability(slot, profile, event.duration),
   );
   const newSlots = slots.filter(
     (slot) =>
@@ -3625,15 +3828,12 @@ var schedulerSaveOwnSlots = slotWrap(async (r) => {
       ),
   );
   if (newSlots.length) {
-    const ownEvent = eventForHost(event, uid);
-    if (
-      ownEvent.location === "google-meet" &&
-      !ownEvent.locationValue &&
-      !(await connections(uid)).includes("google")
-    )
+    if (!(await connections(uid)).includes("google"))
       throw new import_https14.HttpsError(
         "failed-precondition",
-        "Connect your Google account in Integrations before publishing Google Meet slots.",
+        googleConnectionError([
+          { name: hostConnectionLabel(profile, {}, uid), providers: [] },
+        ]),
       );
     const start =
       Math.min(...newSlots.map((slot) => slot.startAt)) -
@@ -3697,8 +3897,30 @@ var schedulerSaveOwnSlots = slotWrap(async (r) => {
         "The meeting or your availability changed. Refresh and try again.",
       );
     const allSlots = replaceOwnSlots(current.data(), uid, slots);
+    const hostScheduleTimezones = {
+      ...event.hostScheduleTimezones,
+      ...(typeof r.data.timezone === "string" &&
+      import_luxon7.DateTime.now().setZone(r.data.timezone).isValid
+        ? { [uid]: r.data.timezone }
+        : {}),
+    };
+    const hostDescriptions = {
+      ...event.hostDescriptions,
+      ...(typeof r.data.hostDescription === "string"
+        ? { [uid]: text(r.data.hostDescription, 2e3) }
+        : {}),
+    };
+    const hostEmailContents = {
+      ...event.hostEmailContents,
+      ...(typeof r.data.emailContent === "string"
+        ? { [uid]: text(r.data.emailContent, 5e3) }
+        : {}),
+    };
     tx.update(ref, {
+      hostDescriptions,
+      hostEmailContents,
       hostSlots: allSlots,
+      hostScheduleTimezones,
       slotsVersion: (event.slotsVersion || 0) + 1,
       updatedAt: Date.now(),
     });
@@ -3717,7 +3939,17 @@ var schedulerSaveOwnSlots = slotWrap(async (r) => {
     });
     tx.set(
       collection("host_assignments").doc(`${id}_${uid}`),
-      hostAssignment(id, { ...event, hostSlots: allSlots }, uid),
+      hostAssignment(
+        id,
+        {
+          ...event,
+          hostSlots: allSlots,
+          hostScheduleTimezones,
+          hostDescriptions,
+          hostEmailContents,
+        },
+        uid,
+      ),
     );
     tx.create(collection("audit").doc(), {
       action: "host-own-slots-updated",
@@ -3780,6 +4012,8 @@ function publicEvent(doc) {
     hostPhones,
     hostLocations,
     selfSchedulingHostUids,
+    hostEmailContents,
+    attendeeEmailContent,
     slotsVersion,
     ...event
   } = doc.data();
@@ -3796,6 +4030,61 @@ function publicEvent(doc) {
     assignedCount: participantUids.length,
   };
 }
+async function ensurePublicBusy(hostIds) {
+  await Promise.all(
+    [...new Set(hostIds)].map(async (uid) => {
+      const marker = collection("busy_initialized").doc(uid);
+      if ((await marker.get()).exists) return;
+      const existing = await collection("bookings")
+        .where("ownerId", "==", uid)
+        .get();
+      for (const booking of existing.docs) {
+        if (!publicBusy(booking.data())) continue;
+        await db2.runTransaction(async (tx) => {
+          const current = await tx.get(booking.ref);
+          const row = publicBusy(current.data());
+          if (row) tx.set(collection("public_busy").doc(booking.id), row);
+          else tx.delete(collection("public_busy").doc(booking.id));
+        });
+      }
+      await marker.set({ initializedAt: Date.now() });
+    }),
+  );
+}
+var schedulerBookingBusy = (0, import_firestore6.onDocumentWritten)(
+  {
+    region,
+    database: DATABASE_ID,
+    document: "scheduler_bookings/{bookingId}",
+    retry: true,
+  },
+  async (event) => {
+    const id = event.params.bookingId;
+    await db2.runTransaction(async (tx) => {
+      const current = await tx.get(collection("bookings").doc(id));
+      const row = publicBusy(current.data());
+      if (row) tx.set(collection("public_busy").doc(id), row);
+      else tx.delete(collection("public_busy").doc(id));
+    });
+  },
+);
+async function publicHostContacts(event) {
+  const ids = [
+    .../* @__PURE__ */ new Set([event.ownerId, ...(event.teamHostUids || [])]),
+  ].filter(Boolean);
+  if (!ids.length) return {};
+  const hosts = await db2.getAll(
+    ...ids.map((uid) => collection("hosts").doc(uid)),
+  );
+  return Object.fromEntries(
+    hosts
+      .filter((h) => h.exists)
+      .map((h) => [
+        h.id,
+        { name: h.data().name || "Host", email: h.data().email || "" },
+      ]),
+  );
+}
 var schedulerPublicPage = wrap(async (r) => {
   await throttle(r, "page");
   const s = await collection("slugs").doc(safeId(r.data.slug)).get();
@@ -3810,6 +4099,10 @@ var schedulerPublicPage = wrap(async (r) => {
       .where("ownerId", "==", host.id)
       .where("active", "==", true)
       .get();
+  await ensurePublicBusy([
+    host.id,
+    ...events.docs.flatMap((event) => event.data().teamHostUids || []),
+  ]);
   return {
     host: {
       id: host.id,
@@ -3818,7 +4111,12 @@ var schedulerPublicPage = wrap(async (r) => {
       slug: h.slug,
       timezone: h.timezone,
     },
-    events: events.docs.map(publicEvent),
+    events: await Promise.all(
+      events.docs.map(async (doc) => ({
+        ...publicEvent(doc),
+        hostContacts: await publicHostContacts(doc.data()),
+      })),
+    ),
   };
 });
 var schedulerPublicEvent = wrap(async (r) => {
@@ -3831,6 +4129,7 @@ var schedulerPublicEvent = wrap(async (r) => {
     throw new import_https14.HttpsError("not-found", "Host unavailable.");
   await requireHost(h.id);
   const p = h.data();
+  await ensurePublicBusy([h.id, ...(s.data().teamHostUids || [])]);
   return {
     host: {
       id: h.id,
@@ -3839,7 +4138,9 @@ var schedulerPublicEvent = wrap(async (r) => {
       slug: p.slug,
       timezone: p.timezone,
     },
-    events: [publicEvent(s)],
+    events: [
+      { ...publicEvent(s), hostContacts: await publicHostContacts(s.data()) },
+    ],
   };
 });
 async function context(
@@ -3874,10 +4175,10 @@ async function context(
   const host = hs.data();
   if (
     !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-    !import_luxon6.DateTime.fromISO(date, { zone: host.timezone }).isValid
+    !import_luxon7.DateTime.fromISO(date, { zone: host.timezone }).isValid
   )
     bad("Invalid date.");
-  const day = import_luxon6.DateTime.fromISO(date, { zone: host.timezone }),
+  const day = import_luxon7.DateTime.fromISO(date, { zone: host.timezone }),
     start = day.startOf("day").toMillis(),
     end = day.endOf(wholeMonth ? "month" : "day").toMillis();
   const query = collection("bookings")
@@ -3923,7 +4224,7 @@ async function context(
     .map((d) => d.data());
   const today = existing.filter(
     (b) =>
-      import_luxon6.DateTime.fromMillis(b.startAt, {
+      import_luxon7.DateTime.fromMillis(b.startAt, {
         zone: host.timezone,
       }).toISODate() === date,
   );
@@ -3971,7 +4272,7 @@ var schedulerSlots = slotWrap(async (r) => {
         "This fixed event has no valid saved start time. Open its editor and save its date and time.",
       );
     const profile = await collection("hosts").doc(data.ownerId).get();
-    const date = import_luxon6.DateTime.fromMillis(data.fixedStartAt, {
+    const date = import_luxon7.DateTime.fromMillis(data.fixedStartAt, {
       zone: profile.data()?.timezone || data.meetingTimezone || "UTC",
     }).toISODate();
     const c2 = await context(event.id, date);
@@ -4056,7 +4357,7 @@ var schedulerSlots = slotWrap(async (r) => {
         const rows = (data.hostSlots || []).filter(
           (s) =>
             s.hostUid === group.hostUid &&
-            import_luxon6.DateTime.fromMillis(s.startAt, {
+            import_luxon7.DateTime.fromMillis(s.startAt, {
               zone: profiles.get(s.hostUid).timezone,
             }).toISODate() === group.date,
         );
@@ -4124,7 +4425,7 @@ var schedulerSlots = slotWrap(async (r) => {
   if (r.data.month !== void 0) {
     if (!/^\d{4}-\d{2}$/.test(r.data.month))
       bad("Choose a valid calendar month.");
-    const requested = import_luxon6.DateTime.fromISO(`${r.data.month}-01`, {
+    const requested = import_luxon7.DateTime.fromISO(`${r.data.month}-01`, {
       zone: "UTC",
     });
     if (!requested.isValid) bad("Choose a valid calendar month.");
@@ -4196,7 +4497,7 @@ async function book(r, reschedule = false) {
         "The rescheduling window has closed.",
       );
   }
-  if (v.timezone && !import_luxon6.DateTime.now().setZone(v.timezone).isValid)
+  if (v.timezone && !import_luxon7.DateTime.now().setZone(v.timezone).isValid)
     bad("Invalid attendee time zone.");
   const eventId = old?.eventId || v.eventId,
     startAt = Number(v.startAt);
@@ -4208,7 +4509,11 @@ async function book(r, reschedule = false) {
       "permission-denied",
       "This meeting already has assigned attendees. Sign in to My meetings.",
     );
-  const attendee = await assertBookingAudience(ev.data(), r);
+  const staffReschedule = Boolean(old && r.auth?.uid &&
+    (r.auth.uid === old.ownerId || r.auth.uid === old.organizerId));
+  const attendee = staffReschedule
+    ? { uid: old.attendeeUid || null, email: old.attendeeEmail }
+    : await assertBookingAudience(ev.data(), r);
   if (
     old &&
     ev.data().audience === "registered" &&
@@ -4256,7 +4561,7 @@ async function book(r, reschedule = false) {
       ? hs
       : await collection("hosts").doc(ev.data().ownerId).get();
   const organizerProfile = organizerSnapshot.data() || {};
-  const date = import_luxon6.DateTime.fromMillis(startAt, {
+  const date = import_luxon7.DateTime.fromMillis(startAt, {
       zone: hs.data().timezone,
     }).toISODate(),
     c = await context(eventId, date, old ? ref.id : null, selectedHostId);
@@ -4332,6 +4637,7 @@ async function book(r, reschedule = false) {
     eventId,
     eventTitle: event.title,
     eventDescription: event.description || "",
+    ...eventAttendeeContent(event, c.hostId),
     hostName: c.host.name,
     hostEmail: c.host.email,
     timezone: c.host.timezone,
@@ -4432,7 +4738,7 @@ async function book(r, reschedule = false) {
     if (
       others.filter(
         (b) =>
-          import_luxon6.DateTime.fromMillis(b.startAt, {
+          import_luxon7.DateTime.fromMillis(b.startAt, {
             zone: hostNow.data().timezone,
           }).toISODate() === date,
       ).length >= event.dailyLimit ||
@@ -4463,6 +4769,10 @@ async function book(r, reschedule = false) {
         { merge: true },
       );
     tx.set(ref, data);
+    const busyProjection = publicBusy(data);
+    if (busyProjection)
+      tx.set(collection("public_busy").doc(id), busyProjection);
+    else tx.delete(collection("public_busy").doc(id));
     tx.create(collection("jobs").doc(`${id}_${data.revision}`), {
       bookingId: id,
       revision: data.revision,
@@ -4501,9 +4811,30 @@ var schedulerCancel = wrap(async (r) => {
         "failed-precondition",
         "The cancellation window has closed. Contact the host.",
       );
+    const cancelledByHost =
+      !!r.auth?.uid &&
+      (r.auth.uid === b.ownerId || r.auth.uid === b.organizerId);
+    const cancellationReason = text(r.data.reason, 2e3);
+    if (cancelledByHost && !cancellationReason)
+      bad("Enter a cancellation reason to notify the attendee.");
+    const cancelledAt = Date.now();
     const revision = b.revision + 1;
+    tx.create(collection("audit").doc(), {
+      action: "booking-cancelled",
+      bookingId: ref.id,
+      actor: r.auth?.uid || "attendee-link",
+      at: cancelledAt,
+      reason: cancellationReason,
+      originalStartAt: b.startAt,
+      cancelledByHost,
+    });
+    tx.delete(collection("public_busy").doc(ref.id));
     tx.update(ref, {
       status: "cancelled",
+      cancellationReason,
+      cancelledByHost,
+      cancelledAt,
+      cancelledBy: r.auth?.uid || "attendee-link",
       revision,
       syncStatus: "pending",
       updatedAt: Date.now(),
@@ -4691,7 +5022,8 @@ async function bookingEmailSettings(b) {
 }
 async function mail(b, id, kind) {
   const settings = await bookingEmailSettings(b);
-  if (!settings.enabled) return;
+  const hostCancellation = kind === "cancel" && b.cancelledByHost;
+  if (!settings.enabled && !hostCancellation) return;
   const staff = hostRecipients(b);
   if (b.organizerId && !b.organizerEmail && b.organizerId !== b.ownerId) {
     const organizer = await collection("hosts").doc(b.organizerId).get();
@@ -4740,7 +5072,11 @@ async function mail(b, id, kind) {
         !person.staff && state === "declined" && kind !== "cancel"
           ? "declined"
           : kind;
-    if (!emailAllowed(settings, effectiveKind, person.staff)) continue;
+    if (
+      !(hostCancellation && !person.staff) &&
+      !emailAllowed(settings, effectiveKind, person.staff)
+    )
+      continue;
     const title =
       kind === "cancel"
         ? "Meeting cancelled"
@@ -4753,7 +5089,7 @@ async function mail(b, id, kind) {
               : b.participants?.length || b.revision === 1
                 ? "Meeting confirmed"
                 : "Booking rescheduled";
-    const time = import_luxon6.DateTime.fromMillis(b.startAt, {
+    const time = import_luxon7.DateTime.fromMillis(b.startAt, {
       zone: person.staff ? b.timezone : b.attendeeTimezone || b.timezone,
     }).toFormat("cccc, dd LLL yyyy \xB7 HH:mm ZZZZ");
     let managementUrl = `${origin()}/${person.staff ? "bookings" : "my-meetings"}`;
@@ -4911,7 +5247,7 @@ var schedulerMeetingEmails = wrap(async (r) => {
               message: {
                 subject: `Invitation: ${booking.eventTitle}`,
                 text: `You are invited to ${booking.eventTitle} with ${booking.hostName}.
-${import_luxon6.DateTime.fromMillis(booking.startAt, { zone: booking.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
+${import_luxon7.DateTime.fromMillis(booking.startAt, { zone: booking.timezone }).toFormat("dd LLL yyyy HH:mm ZZZZ")}
 Accept or decline: ${origin()}/my-meetings`,
               },
             });
@@ -5026,6 +5362,8 @@ var schedulerSyncBooking = (0, import_firestore6.onDocumentCreated)(
         attempts: import_firestore5.FieldValue.increment(1),
       });
       try {
+        if (job.action === "cancel" && b.revision === job.revision)
+          await mail(b, ref.id, "cancel");
         await removeExternal(b.ownerId, job.oldIds);
         if (b.revision !== job.revision) {
           await removeExternal(b.ownerId, job.partialIds || {});
@@ -5121,6 +5459,15 @@ var schedulerRetrySync = wrap(async (r) => {
 var schedulerReminders = (0, import_scheduler.onSchedule)(
   { schedule: "every 5 minutes", region, secrets, maxInstances: 1 },
   async () => {
+    const expiredBusy = await collection("public_busy")
+      .where("expiresAt", "<", Date.now() - 864e5)
+      .limit(400)
+      .get();
+    if (!expiredBusy.empty) {
+      const cleanup = db2.batch();
+      expiredBusy.docs.forEach((doc) => cleanup.delete(doc.ref));
+      await cleanup.commit();
+    }
     const now = Date.now(),
       s = await collection("bookings")
         .where("status", "==", "confirmed")
@@ -5142,14 +5489,17 @@ var schedulerReminders = (0, import_scheduler.onSchedule)(
     schedulerAccess,
     schedulerAdminBookings,
     schedulerAdminLogin,
+    schedulerAdminVerifyEmail,
     schedulerAttendeeDetails,
     schedulerBook,
+    schedulerBookingBusy,
     schedulerCancel,
     schedulerConnect,
     schedulerDeleteEvent,
     schedulerDisconnect,
     schedulerDispatchMail,
     schedulerGetBooking,
+    schedulerHostCalendarStatus,
     schedulerJoinMeeting,
     schedulerMeetingEmails,
     schedulerMyMeetings,

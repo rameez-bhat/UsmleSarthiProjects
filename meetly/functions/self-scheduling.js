@@ -52,9 +52,19 @@ export function hostAssignment(eventId, event, uid) {
     hostUid: uid,
     ownerId: event.ownerId,
     title: event.title,
+    attendeeEmailContent: event.attendeeEmailContent || "",
+    hostDescriptions: event.hostDescriptions?.[uid]
+      ? { [uid]: event.hostDescriptions[uid] }
+      : {},
+    hostEmailContents: event.hostEmailContents?.[uid]
+      ? { [uid]: event.hostEmailContents[uid] }
+      : {},
     duration: event.duration,
     active: event.active,
     schedulingMode: event.schedulingMode,
+    hostScheduleTimezones: event.hostScheduleTimezones?.[uid]
+      ? { [uid]: event.hostScheduleTimezones[uid] }
+      : {},
     hostSlots: (event.hostSlots || []).filter((slot) => slot.hostUid === uid),
     updatedAt: Date.now(),
   };

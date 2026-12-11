@@ -15,7 +15,7 @@ export function googleConnectionError(hosts) {
   return missing
     .map(
       (host) =>
-        `${host.name || "Host"}: please connect your Google account to SAMAY in Integrations before this event can be saved.`,
+        `${host.name || "Host"}: please connect your Google Calendar to SAMAY in Integrations first. Only then can you add slots or save this event.`,
     )
     .join("\n");
 }

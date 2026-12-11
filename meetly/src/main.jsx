@@ -503,12 +503,15 @@ function WorkspaceApp() {
       type: "confirm",
       title: "Cancel this meeting?",
       body: `${b.eventTitle} with ${b.attendeeName}. Both participants will be notified when email delivery is configured.`,
-      action: () =>
+      requireReason:
+        !!user?.uid && (user.uid === b.ownerId || user.uid === b.organizerId),
+      action: (reason) =>
         act(async () => {
           if (live)
             await api("Cancel", {
               id: b.id,
               token: b.token,
+              reason: typeof reason === "string" ? reason : "",
             });
           else
             setDemo((d) => ({
@@ -577,7 +580,7 @@ function WorkspaceApp() {
         ...(old
           ? {
               id: old.id,
-              token: old.token,
+              ...(old.token ? { token: old.token } : {}),
             }
           : {
               eventId: event.id,
@@ -643,10 +646,13 @@ function WorkspaceApp() {
         Array.isArray(event.hostSlots)) ||
         event.schedulingMode === "fixed")
     )
-      return loadPublishedSlots({
-        ...event,
-        hostName: event.hostName || host.name,
-      });
+      return loadPublishedSlots(
+        {
+          ...event,
+          hostName: event.hostName || host.name,
+        },
+        old?.id,
+      );
     if (live) {
       const result = await api("Slots", {
         ...(date.startsWith("month:") ? { month: date.slice(6) } : { date }),
@@ -1068,6 +1074,13 @@ function WorkspaceApp() {
                   act={act}
                   bookings={bookings}
                   cancelBooking={cancelBooking}
+                  rescheduleBooking={(booking) => act(async () => {
+                    const data = live
+                      ? await api("PublicEvent", { eventId: booking.eventId })
+                      : { host: demo.profile, events: demo.events };
+                    setManage(null);
+                    setBookingPage({ ...data, eventId: booking.eventId, reschedule: booking });
+                  })}
                   downloadICS={downloadICS}
                   notify={notify}
                   profile={profile}

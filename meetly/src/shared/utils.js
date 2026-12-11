@@ -154,6 +154,7 @@ export const time = (ms, zone) =>
     month: undefined,
     hour: "2-digit",
     minute: "2-digit",
+    hour12: true,
   });
 
 export const localDate = () => {

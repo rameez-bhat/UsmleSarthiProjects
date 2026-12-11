@@ -43,6 +43,7 @@ export function normalizeHostSlots(input, hostIds, profiles, event) {
       throw new HttpsError("invalid-argument", "Remove duplicate host times.");
     seen.add(key);
     return {
+      availabilityOverride: value.availabilityOverride === true,
       hostUid: value.hostUid,
       hostName: host.name,
       date: value.date,

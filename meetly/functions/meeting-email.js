@@ -1,3 +1,4 @@
+import { renderAttendeeMessage } from "../shared/attendee-email-content.js";
 const escape = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -135,10 +136,12 @@ export function meetingEmail({
     person.response !== "invited";
   const button = (url, label) =>
     `<a href="${safeLink(url)}" style="display:inline-block;margin:8px 8px 8px 0;padding:13px 20px;border-radius:8px;background:#176b57;color:#fff;text-decoration:none;font-weight:bold">${label}</a>`;
-  const intro = person.staff
+  const defaultIntro = person.staff
     ? "Here are the latest meeting and attendee details."
     : cancelled
-      ? "Your meeting has been cancelled."
+      ? b.cancelledByHost
+        ? "Your booking has been cancelled by the host."
+        : "Your meeting has been cancelled."
       : person.response === "declined"
         ? "Your invitation has been declined."
         : title === "Meeting reminder"
@@ -146,11 +149,50 @@ export function meetingEmail({
           : title === "Booking rescheduled"
             ? "Your meeting has been rescheduled."
             : "Thanks for booking the meeting! We look forward to meeting you.";
-  const description = String(b.eventDescription || "").trim();
+  const customAllowed =
+    !person.staff &&
+    !cancelled &&
+    person.response !== "declined" &&
+    person.response !== "invited" &&
+    title !== "Meeting reminder";
+  const placeholders = {
+    student_name: person.staff
+      ? b.attendeeName || "Attendees"
+      : person.name || ownParticipant?.name || b.attendeeName || "Student",
+    student_email: person.staff
+      ? b.attendeeEmail || ""
+      : person.email || ownParticipant?.email || b.attendeeEmail || "",
+    host_name: b.hostName || "",
+    host_email: b.hostEmail || "",
+    event_name: b.eventTitle || "",
+    meeting_time: time,
+    meeting_link: canJoin ? link || "" : "",
+  };
+  const intro =
+    customAllowed && b.attendeeEmailContent
+      ? renderAttendeeMessage(b.attendeeEmailContent, placeholders)
+      : defaultIntro;
+  const hostDescription = renderAttendeeMessage(
+    b.hostDescription || "",
+    placeholders,
+  ).trim();
+  const hostDescriptionHtml = hostDescription
+    ? `<h3 style="margin:24px 0 10px;font-size:16px">About your host’s meeting</h3><p style="white-space:pre-wrap;line-height:1.7">${escape(hostDescription)}</p>`
+    : "";
+  const cancellationReason = cancelled
+    ? String(b.cancellationReason || "").trim()
+    : "";
+  const cancellationHtml = cancellationReason
+    ? `<h3>Cancellation reason</h3><p style="white-space:pre-wrap;line-height:1.7">${escape(cancellationReason)}</p>`
+    : "";
+  const description = renderAttendeeMessage(
+    b.eventDescription || "",
+    placeholders,
+  ).trim();
   const descriptionHtml = description
     ? `<h3 style="margin:24px 0 10px;font-size:16px">About this meeting</h3><p style="white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7">${escape(description)}</p>`
     : "";
-  const text = `${title}\n${intro}\nMeeting Name: ${b.eventTitle}\nMeeting With: ${b.hostName}\nTime: ${time}${description ? `\nMeeting description: ${description}` : ""}\n${canJoin ? link || "" : ""}${
+  const text = `${title}\n${intro}${cancellationReason ? `\nCancellation reason: ${cancellationReason}` : ""}\nMeeting Name: ${b.eventTitle}\nMeeting With: ${b.hostName}\nTime: ${time}${hostDescription ? `\nHost description: ${hostDescription}` : ""}${description ? `\nMeeting description: ${description}` : ""}\n${canJoin ? link || "" : ""}${
     person.staff
       ? people
           .map(
@@ -167,6 +209,6 @@ export function meetingEmail({
           .join("\n")
       : ownAnswersText
   }\nView details: ${managementUrl}${canJoin ? `\nAdd to Google Calendar: ${calendar.href}` : ""}\n\nThanks & Regards,\nUSMLE Sarthi Team`;
-  const html = `<!doctype html><html><body style="margin:0;background:#f3f7f5;font-family:Arial,sans-serif;color:#203b32"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td style="padding:24px 12px"><table role="presentation" style="max-width:600px;width:100%;margin:auto;background:#fff;border-radius:16px" cellspacing="0" cellpadding="0"><tr><td style="padding:28px;background:#176b57;color:#fff;border-radius:16px 16px 0 0"><span style="font-size:13px;letter-spacing:3px">SAMAY</span><h1 style="font-size:25px;margin:14px 0 0">${escape(title)}</h1></td></tr><tr><td style="padding:28px"><p>Hello ${escape(person.name || (person.staff ? b.hostName : b.attendeeName) || "there")},</p><p style="line-height:1.7">${escape(intro)}</p><table role="presentation" style="width:100%">${row("Meeting Name", b.eventTitle)}${row("Meeting With", b.hostName)}${row("Time", time)}</table>${descriptionHtml}${attendees}${ownAnswersHtml}${canJoin && link && !safeLink(link) ? `<p style="white-space:pre-wrap;line-height:1.7">${escape(link)}</p>` : ""}<div>${canJoin && safeLink(link) ? button(link, "Join meeting") : ""}${button(managementUrl, "View meeting details")}${canJoin ? button(calendar.href, "&#128197; Add to Google Calendar") : ""}</div><p style="margin-top:28px;line-height:1.7">Thanks &amp; Regards,<br><strong>USMLE Sarthi Team</strong></p></td></tr></table></td></tr></table></body></html>`;
+  const html = `<!doctype html><html><body style="margin:0;background:#f3f7f5;font-family:Arial,sans-serif;color:#203b32"><table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td style="padding:24px 12px"><table role="presentation" style="max-width:600px;width:100%;margin:auto;background:#fff;border-radius:16px" cellspacing="0" cellpadding="0"><tr><td style="padding:28px;background:#176b57;color:#fff;border-radius:16px 16px 0 0"><span style="font-size:13px;letter-spacing:3px">SAMAY</span><h1 style="font-size:25px;margin:14px 0 0">${escape(title)}</h1></td></tr><tr><td style="padding:28px"><p>Hello ${escape(person.name || (person.staff ? b.hostName : b.attendeeName) || "there")},</p><p style="white-space:pre-wrap;line-height:1.7">${escape(intro)}</p>${cancellationHtml}<table role="presentation" style="width:100%">${row("Meeting Name", b.eventTitle)}${row("Meeting With", b.hostName)}${row("Time", time)}</table>${descriptionHtml}${hostDescriptionHtml}${attendees}${ownAnswersHtml}${canJoin && link && !safeLink(link) ? `<p style="white-space:pre-wrap;line-height:1.7">${escape(link)}</p>` : ""}<div>${canJoin && safeLink(link) ? button(link, "Join meeting") : ""}${button(managementUrl, "View meeting details")}${canJoin ? button(calendar.href, "&#128197; Add to Google Calendar") : ""}</div><p style="margin-top:28px;line-height:1.7">Thanks &amp; Regards,<br><strong>USMLE Sarthi Team</strong></p></td></tr></table></td></tr></table></body></html>`;
   return { text, html };
 }
