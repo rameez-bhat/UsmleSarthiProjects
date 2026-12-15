@@ -408,10 +408,12 @@ export default function PhysicianPaymentsReport() {
         {Object.keys(paymentColors).filter(status=>status!=='Paid to Physician').map(status=><Chip key={status} label={status} size="small" sx={{bgcolor:paymentColors[status].tag,color:paymentColors[status].text,fontWeight:600}}/>)}
       </Box>
       <TableContainer component={Paper} sx={{mb:3,maxHeight:520}}><Table stickyHeader size="small">
-        <TableHead><TableRow>{['Student','Location','Physician','Rotation Start / Due','Rotation Status','Student Payment Status','Student Fee','Discount','Student Paid','Physician Rate','Actual Physician Paid','Payment Details','Physician Payment','Linked Batches'].map(t=><TableCell key={t}>{t}</TableCell>)}</TableRow></TableHead>
+        <TableHead><TableRow>{['Student','Location','Physician Payment','Physician','Rotation Start / Due','Rotation Status','Student Payment Status','Student Fee','Discount','Student Paid','Physician Rate','Actual Physician Paid','Payment Details','Linked Batches'].map(t=><TableCell key={t}>{t}</TableCell>)}</TableRow></TableHead>
         <TableBody>{displayedRows.map(r=><TableRow key={r.id} hover sx={{backgroundColor:paymentColors[r.physicianPaymentStatus]?.row, '&:hover':{backgroundColor:paymentColors[r.physicianPaymentStatus]?.hover}, '& td:first-of-type':{borderLeft:`4px solid ${paymentColors[r.physicianPaymentStatus]?.tag || '#9e9e9e'}`}}}>
           <TableCell>{r.student}<br></br>({r.email ? <a href={`/admin/userdetails/${encodeURIComponent(r.uid)}`} target="_blank" rel="noopener noreferrer">{r.email}</a> : '—'})<Typography variant="caption" display="block">{r.studentId}</Typography></TableCell>
-          <TableCell>{r.site}</TableCell><TableCell>{r.physician}</TableCell>
+          <TableCell>{r.site}</TableCell>
+          <TableCell><Chip size="small" label={r.physicianPaymentStatus} sx={{bgcolor:paymentColors[r.physicianPaymentStatus]?.tag,color:paymentColors[r.physicianPaymentStatus]?.text,fontWeight:600}}/></TableCell>
+          <TableCell>{r.physician}</TableCell>
           <TableCell>{dateStr(r.startDate)}</TableCell><TableCell>{r.physicianPaymentStatus==='Due to Physician' ? <TextField select size="small" fullWidth value={r.rotationStatus || ''} disabled={busy || !!statusSaving[r.id]} onChange={e=>updateRotationStatus(r,e.target.value)} sx={{minWidth:220}} SelectProps={{displayEmpty:true}}>
             <MenuItem value="" disabled>Select rotation status</MenuItem>
             {r.rotationStatus && !ROTATION_STATUSES.includes(r.rotationStatus) && <MenuItem value={r.rotationStatus} disabled>{r.rotationStatus}</MenuItem>}
@@ -419,7 +421,7 @@ export default function PhysicianPaymentsReport() {
           </TextField> : r.rotationStatus}{statusSaving[r.id] && <Typography variant="caption">Saving...</Typography>}</TableCell>
           <TableCell><Chip size="small" label={r.paymentStatusRaw||'Not specified'}/></TableCell>
           <TableCell>{r.studentCharged===null?'Unknown':money(r.studentCharged)}</TableCell><TableCell>{r.discount===null?'Verify coupon':money(r.discount)}<Typography variant='caption' display='block'>{r.coupons.join('; ')}</Typography></TableCell><TableCell>{money(r.studentPaid)}</TableCell><TableCell>{r.physicianRate===null?'Unknown':money(r.physicianRate)}</TableCell>
-          <TableCell>{r.actualPaid===null?'—':money(r.actualPaid)}</TableCell><TableCell>{dateStr(r.actualDate)} {r.actualMethod}<Typography variant='caption' display='block'>{r.actualNotes}</Typography></TableCell><TableCell><Chip size="small" label={r.physicianPaymentStatus} sx={{bgcolor:paymentColors[r.physicianPaymentStatus]?.tag,color:paymentColors[r.physicianPaymentStatus]?.text,fontWeight:600}}/></TableCell><TableCell>{r.batchIds.map(x=>x.split('|').pop()).join(', ')||'—'}</TableCell>
+          <TableCell>{r.actualPaid===null?'—':money(r.actualPaid)}</TableCell><TableCell>{dateStr(r.actualDate)} {r.actualMethod}<Typography variant='caption' display='block'>{r.actualNotes}</Typography></TableCell><TableCell>{r.batchIds.map(x=>x.split('|').pop()).join(', ')||'—'}</TableCell>
         </TableRow>)}{!displayedRows.length&&<TableRow><TableCell colSpan={14}>No matching rotations.</TableCell></TableRow>}</TableBody>
       </Table></TableContainer>
       <Box sx={{display:'flex',justifyContent:'space-between',alignItems:'center',mb:1,gap:1}}>
