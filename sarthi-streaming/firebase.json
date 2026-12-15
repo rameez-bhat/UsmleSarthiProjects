@@ -1,1 +1,13 @@
-{"functions":{"source":"functions","codebase":"sarthistreaming","predeploy":["npm --prefix functions run build"]},"firestore":[{"database":"sarthistreaming","rules":"firestore.rules"}],"hosting":{"target":"streaming","public":"dist","rewrites":[{"source":"**","destination":"/index.html"}]}}
+{
+  "functions": {
+    "source": "functions",
+    "codebase": "sarthistreaming",
+    "predeploy": ["npm --prefix functions run build"]
+  },
+  "firestore": [{ "database": "sarthistreaming", "rules": "firestore.rules" }],
+  "hosting": {
+    "target": "sarthi-streaming",
+    "public": "dist",
+    "rewrites": [{ "source": "**", "destination": "/index.html" }]
+  }
+}

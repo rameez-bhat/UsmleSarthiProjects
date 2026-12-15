@@ -1259,6 +1259,32 @@ async function resolveParticipants(uids, identityDb) {
     }),
   );
 }
+// Only the verified email from Firebase Authentication can claim a guest booking.
+// Never transfer a booking that is already attached to another account.
+async function claimGuestBooking(database, ref, auth) {
+  const email = auth?.token?.email?.trim().toLowerCase();
+  if (!auth?.uid || auth.token?.email_verified !== true || !email)
+    throw new import_https9.HttpsError("permission-denied", "A verified account email is required.");
+  return database.runTransaction(async (tx) => {
+    const snapshot = await tx.get(ref);
+    if (!snapshot.exists) return null;
+    const booking = snapshot.data();
+    if (
+      booking.attendeeEmail?.trim().toLowerCase() !== email ||
+      (booking.attendeeUid && booking.attendeeUid !== auth.uid) ||
+      booking.participants?.length || booking.participantUids?.length ||
+      (booking.bookingAudience && booking.bookingAudience !== "anyone")
+    ) return null;
+    if (!booking.attendeeUid) {
+      tx.update(ref, {
+        attendeeUid: auth.uid,
+        attendeeIdentityVerified: true,
+      });
+    }
+    return { ...booking, attendeeUid: auth.uid };
+  });
+}
+
 function personalMeeting(id, booking, uid) {
   if (booking.attendeeUid !== uid && !booking.participantUids?.includes(uid))
     throw new import_https9.HttpsError(
@@ -2824,18 +2850,35 @@ var schedulerMyMeetings = wrap(async (r) => {
       "permission-denied",
       "A registered Users account is required.",
     );
+  const email = text(r.auth.token.email, 254).toLowerCase();
   const pages = await Promise.all([
     collection("bookings")
       .where("participantUids", "array-contains", uid)
       .get(),
     collection("bookings").where("attendeeUid", "==", uid).get(),
+    ...(email ? [collection("bookings").where("attendeeEmail", "==", email).get()] : []),
   ]);
-  const meetings = /* @__PURE__ */ new Map();
-  for (const page of pages)
+  const guests = pages[2] || { docs: [] };
+  const meetings = new Map();
+  for (const page of pages.slice(0, 2))
     for (const doc of page.docs) {
       const b = doc.data();
       meetings.set(doc.id, personalMeeting(doc.id, b, uid));
     }
+  // Recheck inside a transaction: email, roster or ownership may have changed.
+  // Process in small batches to avoid a burst of writes for old booking history.
+  const candidates = guests.docs.filter((doc) => {
+    const b = doc.data();
+    return !meetings.has(doc.id) && !b.attendeeUid &&
+      !b.participants?.length && !b.participantUids?.length &&
+      (!b.bookingAudience || b.bookingAudience === "anyone");
+  });
+  for (let offset = 0; offset < candidates.length; offset += 8) {
+    await Promise.all(candidates.slice(offset, offset + 8).map(async (doc) => {
+      const booking = await claimGuestBooking(db2, doc.ref, r.auth);
+      if (booking) meetings.set(doc.id, personalMeeting(doc.id, booking, uid));
+    }));
+  }
   return {
     meetings: [...meetings.values()].sort((a, b) => a.startAt - b.startAt),
   };

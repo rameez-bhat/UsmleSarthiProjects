@@ -1,32 +1,114 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
 import { api } from "../config/firebase";
+
 export type Item = {
-    id: string;
-    name?: string;
-    title?: string;
-    email?: string;
-    userId?: string;
-    groupId?: string;
-    status?: string | number;
-    description?: string;
-    groupIds?: string[];
-    published?: boolean;
-    bunnyVideoId?: string;
-    provider?: string;
+  id: string;
+
+  uid?: string;
+
+  name?: string;
+
+  displayName?: string;
+
+  title?: string;
+
+  email?: string;
+
+  role?: string;
+
+  Role?: string;
+
+  studentUniqueId?: number | null;
+
+  StudentUniqueId?: number;
+
+  phoneNumber?: string;
+
+  emailVerified?: boolean;
+
+  WhatsappCountry?: string | null;
+
+  WhatsappNumber?: string;
+
+  createdAt?: unknown;
+
+  updatedAt?: unknown;
+
+  userId?: string;
+
+  groupId?: string;
+
+  videoId?: string;
+
+  visibility?: "public" | "restricted";
+
+  status?: string | number;
+
+  description?: string;
+
+  groupIds?: string[];
+
+  published?: boolean;
+
+  bunnyVideoId?: string;
+
+  provider?: string;
+
+  [key: string]: unknown;
 };
-export function useRecords(action: string) {
-    const [items, setItems] = useState<Item[]>([]);
-    const [error, setError] = useState("");
-    const [busy, setBusy] = useState(true);
-    const reload = useCallback(async () => { setBusy(true); setError(""); try {
-        setItems(await api<Item[]>(action));
+
+export function useRecords(action: string, search: string = "", enabled = true) {
+  const [items, setItems] = useState<Item[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(true);
+
+  const requestId = useRef(0);
+
+  const reload = useCallback(async () => {
+    const currentRequest = ++requestId.current;
+    if (!enabled) {
+      setItems([]);
+      setBusy(false);
+      setError("");
+      return;
     }
-    catch (e) {
-        setError(String(e));
-    }
-    finally {
+
+    setBusy(true);
+    setError("");
+
+    try {
+      const result = await api<Item[]>(action, {
+        search: search.trim(),
+      });
+
+      if (currentRequest === requestId.current) {
+        setItems(result);
+      }
+    } catch (e) {
+      if (currentRequest === requestId.current) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (currentRequest === requestId.current) {
         setBusy(false);
-    } }, [action]);
-    useEffect(() => { void reload(); }, [reload]);
-    return { items, error, busy, reload, setError };
+      }
+    }
+  }, [action, search, enabled]);
+
+  useEffect(() => {
+    void reload();
+
+    return () => {
+      requestId.current++;
+    };
+  }, [reload]);
+
+  return {
+    items,
+    error,
+    busy,
+    reload,
+    setError,
+  };
 }

@@ -132,6 +132,10 @@ export default function EditRotation() {
           {
             CommonSet['registration_fee']=AvailabilityDatafromDatabase?.registration_fee;
           }
+          if(AvailabilityDatafromDatabase?.PhysicianToBePaid)
+          {
+            CommonSet['PhysicianToBePaid']=AvailabilityDatafromDatabase?.PhysicianToBePaid;
+          }
           setformdata(CommonSet);
           if(AvailabilityDatafromDatabase?.availabilityData)
           {
@@ -425,6 +429,7 @@ if (formdata?.visaLetterBy?.physician) {
     try {
       const q = query(collection(db, 'Rotations'), where('location_code', '==', location_code));
       const snapshot = await getDocs(q);
+      console.log("PhysicianToBePaid=====>",formdata)
       const DataToSave={
         rotationFeeCollectedBy:formdata.rotationFeeCollectedBy || '',
         rotation_image_url:formdata?.rotation_image_url || '',
@@ -437,6 +442,7 @@ if (formdata?.visaLetterBy?.physician) {
         rank:Number(formdata?.rank || 1000),
         fee:formdata?.fee ,
         registration_fee:formdata?.registration_fee,
+        PhysicianToBePaid:Number(formdata?.PhysicianToBePaid) || Number(formdata?.registration_fee),
         availabilityData: rotationConfigs,
         visaLetterBy: {
   physician: formdata.visaLetterBy.physician,
@@ -718,6 +724,15 @@ if (formdata?.visaLetterBy?.physician) {
         fullWidth
         value={formdata.registration_fee}
         onChange={(event) => onchangeForm(event, "registration_fee")}
+      />
+    </Grid>
+    <Grid item xs={12} sm={6}>
+      <InputLabel>Amount To Be Paid To Physician/Doctor</InputLabel>
+      <TextField
+        type="number"
+        fullWidth
+        value={formdata.PhysicianToBePaid || 0}
+        onChange={(event) => onchangeForm(event, "PhysicianToBePaid")}
       />
     </Grid>
           <Grid item xs={12} sm={6}>

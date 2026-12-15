@@ -1,0 +1,10 @@
+node_modules/
+functions/node_modules/
+functions/lib/
+dist/
+build/
+.firebase/
+.git/
+package-lock.json
+.env*
+*.log

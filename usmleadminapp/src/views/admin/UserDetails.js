@@ -153,6 +153,10 @@ ActualUser=LoginInUserMain.ActualUser;
   		label:'Rotation postponed',
   		value:'Rotation postponed'
  	},
+ 	{
+  		label:'Rotation confirmed by physician',
+  		value:'Rotation confirmed by physician'
+ 	},
   	{
   		label:'No Reply from Student',
   		value:'No Reply from Student'

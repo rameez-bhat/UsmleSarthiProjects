@@ -1,0 +1,13 @@
+{
+  "projects": {},
+  "targets": {
+    "usmlesarthi-residency-match": {
+      "hosting": {
+        "sarthi-streaming": [
+          "sarthi-streaming"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}

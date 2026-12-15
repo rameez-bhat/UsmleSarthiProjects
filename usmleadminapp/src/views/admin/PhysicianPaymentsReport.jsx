@@ -1,16 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 import {
   collection, doc, getDoc, getDocs, query, where, limit,
-  Timestamp, documentId, setDoc, serverTimestamp
+  Timestamp, documentId, setDoc, serverTimestamp, runTransaction
 } from 'firebase/firestore';
 import {
   Box, Button, Paper, Typography, TextField, MenuItem, Grid,
   Table, TableHead, TableBody, TableRow, TableCell, TableContainer,
-  Alert, CircularProgress, Chip
+  Alert, CircularProgress, Chip, Dialog, DialogTitle, DialogContent, DialogActions
 } from '@mui/material';
 // CHANGE THIS IMPORT to match the Firebase initialization file in your project.
 import { db } from '../../firebase';
 
+const paymentColors = {
+  'Paid to Physician': {row:'#e8f5e9',hover:'#c8e6c9',tag:'#2e7d32',text:'#fff'},
+  'Due to Physician': {row:'#ffebee',hover:'#ffcdd2',tag:'#c62828',text:'#fff'},
+  'Physician Collects Fee': {row:'#fffde7',hover:'#fff9c4',tag:'#fbc02d',text:'#212121'},
+  'Needs Verification': {row:'#f5f5f5',hover:'#eeeeee',tag:'#616161',text:'#fff'}
+};
+const ROTATION_STATUSES = ["Connected with physician", "Rotation started", "Rotation completed", "Rotation postponed", "Rotation confirmed by physician", "No Reply from Student", "Physician not replying", "Rotation canceled.", "Not connected with physician"];
 const SAVED_ID = 'physicianpaymentsreport';
 const MAX_DAYS = 93;
 const MAX_PER_SLOT = 150;
@@ -18,7 +25,7 @@ const EMPTY = {
   rotationPeriod: 'month', rotationFrom: '', rotationTo: '',
   duePeriod: 'all', dueFrom: '', dueTo: '',
   physician: '', site: '', student: '', rotationStatus: '',
-  studentPaymentStatus: '', physicianPaymentStatus: '',
+  studentPaymentStatus: '', physicianPaymentStatus: 'Due to Physician',
   paymentDateFrom: '', paymentDateTo: '', paymentMethod: '', teamMember: ''
 };
 const dateValue = v => {
@@ -102,6 +109,57 @@ export default function PhysicianPaymentsReport() {
   const [notice,setNotice] = useState('');
   const [truncated,setTruncated] = useState(false);
   const [loaded,setLoaded] = useState(false);
+  const [ready,setReady] = useState(false);
+  const [batchDetail,setBatchDetail] = useState(null);
+  const batchRequest = useRef(0);
+  const closeBatch = () => { ++batchRequest.current; setBatchDetail(null); };
+  const openBatch = async b => {
+    const run = ++batchRequest.current;
+    setBatchDetail({batch:b,loading:true,students:[],error:''});
+    try {
+      const ids = [...new Set(b.links.map(link=>link.split('|')[0]))];
+      const profiles = new Map(), services = new Map();
+      for (const group of chunk(ids,10)) {
+        const [users,records] = await Promise.all([
+          getDocs(query(collection(db,'Users'),where(documentId(),'in',group))),
+          getDocs(query(collection(db,'UserServices'),where(documentId(),'in',group)))
+        ]);
+        users.forEach(d=>profiles.set(d.id,d.data()));
+        records.forEach(d=>services.set(d.id,d.data()));
+      }
+      const students = [...new Set(b.links)].map(link=>{
+        const [uid,site] = link.split('|');
+        const service = services.get(uid), profile = profiles.get(uid) || service?.profile || {};
+        const matches = entries(service?.RotationData?.Rotations).filter(([,r])=>String(val(r.LocationCode))===site);
+        const payment = service?.RotationData?.DoctorsPayment?.[site]?.PaymentDetails;
+        return {link,uid,site,name:getName(profile)||uid,email:profile.email||'',studentId:profile.StudentUniqueId||'',dates:matches.map(([,r])=>dateStr(r.StartDate)).filter(Boolean).join(', '),amount:matches.length===1 && payment?.Amount!=null ? num(payment.Amount):null};
+      });
+      if(run===batchRequest.current) setBatchDetail({batch:b,loading:false,students,error:''});
+    } catch(e) { if(run===batchRequest.current) setBatchDetail({batch:b,loading:false,students:[],error:e.message}); }
+  };
+  const [statusSaving,setStatusSaving] = useState({});
+  const statusLocks = useRef(new Set());
+  const updateRotationStatus = async (r,next) => {
+    if (r.physicianPaymentStatus !== 'Due to Physician' || !ROTATION_STATUSES.includes(next) || next === r.rotationStatus || statusLocks.current.has(r.id)) return;
+    if (!/^Rotation\d+$/.test(r.rotationKey)) { setError('Invalid rotation key. Refresh the report.'); return; }
+    statusLocks.current.add(r.id);
+    setStatusSaving(old=>({...old,[r.id]:true}));
+    setError('');
+    try {
+      const ref = doc(db,'UserServices',r.uid);
+      await runTransaction(db,async tx=>{
+        const snap = await tx.get(ref);
+        const data = snap.data();
+        const current = data?.RotationData?.Rotations?.[r.rotationKey];
+        if (!current || String(val(current.LocationCode)) !== r.site || dateValue(current.StartDate)?.getTime() !== dateValue(r.startDate)?.getTime() || String(val(current.RotationStatus)) !== r.rotationStatus) throw new Error('Rotation changed since loading. Refresh the report before editing.');
+        tx.update(ref,{[`RotationData.Rotations.${r.rotationKey}.RotationStatus`]:{label:next,value:next}});
+      });
+      setRows(old=>old.map(row=>row.id===r.id?{...row,rotationStatus:next}:row));
+      setNotice(`Rotation status updated for ${r.student}: ${next}`);
+    } catch(e) { setError(`Unable to update rotation status: ${e.message}`); }
+    finally { statusLocks.current.delete(r.id); setStatusSaving(old=>({...old,[r.id]:false})); }
+  };
+  const requestId = useRef(0);
   const change = (key,value) => setFilters(old=>({...old,[key]:value}));
 
   useEffect(()=>{
@@ -111,8 +169,12 @@ export default function PhysicianPaymentsReport() {
         const snap = await getDoc(doc(db,'SavedFilters',SAVED_ID));
         if (!alive || !snap.exists()) return;
         const saved = snap.data();
-        setFilters({...EMPTY,...(saved.filters || {})});
-      } catch(e) { if(alive) setNotice(`Saved filters could not be loaded: ${e.message}`); }
+        const restored={...EMPTY,...(saved.filters || {})};
+        if(['Included in payment batch','Paid to Physician'].includes(restored.physicianPaymentStatus)) restored.physicianPaymentStatus='';
+        if(restored.physicianPaymentStatus==='Not recorded') restored.physicianPaymentStatus='Due to Physician';
+        delete restored.selectedOnly;
+        setFilters(restored);
+      } catch(e) { if(alive) setNotice(`Saved filters could not be loaded: ${e.message}`); } finally { if(alive) setReady(true); }
     })();
     return ()=>{alive=false;};
   },[]);
@@ -129,7 +191,8 @@ export default function PhysicianPaymentsReport() {
   };
 
   const load = async()=>{
-    setError('');setNotice('');setLoaded(false);setTruncated(false);setBusy(true);
+    const run = ++requestId.current;
+    setError('');setNotice('');setLoaded(false);setTruncated(false);setBusy(true);setRows([]);setBatches([]);
     try {
       const rotationRange = periodRange(filters.rotationPeriod,filters.rotationFrom,filters.rotationTo);
       const dueRange = periodRange(filters.duePeriod,filters.dueFrom,filters.dueTo);
@@ -152,6 +215,7 @@ export default function PhysicianPaymentsReport() {
         if (snap.size===MAX_PER_SLOT) hitCap=true;
         snap.forEach(d=>docsById.set(d.id,{id:d.id,...d.data()}));
       }
+      if(run!==requestId.current) return;
       setTruncated(hitCap);
       const rotations = [];
       docsById.forEach((service,uid)=>{
@@ -162,6 +226,7 @@ export default function PhysicianPaymentsReport() {
           rotations.push({uid,rotationKey,rotation:r,service,site});
         });
       });
+      if(run!==requestId.current) return;
       if (!rotations.length) {setRows([]);setBatches([]);setLoaded(true);return;}
       const siteCodes = [...new Set(rotations.map(r=>r.site))];
       const siteMap = new Map();
@@ -211,6 +276,17 @@ export default function PhysicianPaymentsReport() {
         const studentPayments = entries(x.rotation.RotationPayment).map(([,p])=>p);
         const studentPaid = studentPayments.reduce((sum,p)=>sum+(String(p.FeeType||'').toLowerCase()==='application fee'?0:num(p.Amount)),0);
         const rate = site?.PhysicianToBePaid;
+        const direct = x.service?.RotationData?.DoctorsPayment?.[x.site]?.PaymentDetails;
+        const sameSiteCount = entries(x.service?.RotationData?.Rotations).filter(([,r])=>String(val(r.LocationCode))===x.site).length;
+        const actual = direct && sameSiteCount===1 ? direct : null;
+        const recorded = actual && num(actual.Amount)>0;
+        const collector = String(val(site?.rotationFeeCollectedBy)).trim().toLowerCase();
+        const toSarthi = String(val(x.rotation.RotationFeesToSarthi)).trim().toLowerCase();
+        const directCollection = ['physician','doctor'].includes(collector) || toSarthi==='no';
+        const status = directCollection ? (recorded || matchingBatches.length ? 'Needs Verification' : 'Physician Collects Fee') : sameSiteCount>1 && (direct || matchingBatches.length) ? 'Needs Verification' : recorded || matchingBatches.some(b=>b.amount>0 && dateValue(b.paymentDate)) ? 'Paid to Physician' : matchingBatches.length ? 'Needs Verification' : (toSarthi==='yes' || collector==='usmle' || collector==='sarthi') && rate!=null ? 'Due to Physician' : 'Needs Verification';
+        const coupons = [...new Set(studentPayments.map(p=>String(p.CouponCode||'').trim()).filter(Boolean))];
+        const amounts = coupons.map(c=>{const m=c.match(/\$\s*([\d,]+(?:\.\d+)?)/);return m?Number(m[1].replace(/,/g,'')):null;});
+        const discount = !coupons.length ? 0 : coupons.length===1 ? amounts[0] : null;
         return {
           id:`${x.uid}|${x.rotationKey}`,uid:x.uid,rotationKey:x.rotationKey,
           student:getName(profile) || x.uid,studentId:profile.StudentUniqueId || '',
@@ -219,23 +295,33 @@ export default function PhysicianPaymentsReport() {
           startDate:x.rotation.StartDate,rotationStatus:String(val(x.rotation.RotationStatus)),
           paymentStatusRaw:String(val(x.rotation.RotationPaymentStatus)),
           paymentStatus:normalizeStatus(val(x.rotation.RotationPaymentStatus)),
-          studentCharged:site?.StudentToBeCharged==null?null:num(site.StudentToBeCharged),
+          studentCharged:(site?.fee ?? site?.StudentToBeCharged)==null?null:num(site.fee ?? site.StudentToBeCharged),
+          discount,coupons,actualPaid:recorded?num(actual.Amount):null, actualDate:actual?.PaymentDate,actualMethod:String(val(actual?.ModeOfPayment)),actualNotes:actual?.Notes||'',
           studentPaid,physicianRate:rate==null?null:num(rate),
           batchIds:matchingBatches.map(b=>b.id),
-          physicianPaymentStatus:matchingBatches.length?'Included in payment batch':'Not recorded',
+          physicianPaymentStatus:status,
           teamMember:'' // No confirmed Team Member Firestore path was supplied.
         };
       });
+      if(run!==requestId.current) return;
       setRows(result);setBatches(paymentBatches);setLoaded(true);
       if(hitCap) setNotice('Result limit reached for at least one rotation slot. Narrow the date range: totals may be incomplete.');
     } catch(e) {
+      if(run!==requestId.current) return;
       console.error('Physician payment report:',e);
       setError(e.code==='resource-exhausted'
         ? 'Firestore quota exceeded. Wait until quota is available or review billing and usage. No automatic retries are performed.'
         : e.message);
-    } finally {setBusy(false);}
+    } finally {if(run===requestId.current) setBusy(false);}
   };
 
+  useEffect(()=>{
+    if(!ready) return;
+    ++requestId.current;
+    setLoaded(false);setBusy(true);
+    const timer=setTimeout(load,800);
+    return ()=>{clearTimeout(timer);++requestId.current;};
+  },[ready,filters.rotationPeriod,filters.rotationFrom,filters.rotationTo,filters.duePeriod,filters.dueFrom,filters.dueTo]);
   const filteredRows = useMemo(()=>rows.filter(r=>{
     const contains=(a,b)=>String(a||'').toLowerCase().includes(String(b||'').trim().toLowerCase());
     if (filters.physician && !contains(r.physician,filters.physician)) return false;
@@ -243,7 +329,6 @@ export default function PhysicianPaymentsReport() {
     if (filters.student && !contains(`${r.student} ${r.studentId} ${r.email}`,filters.student)) return false;
     if (filters.rotationStatus && !contains(r.rotationStatus,filters.rotationStatus)) return false;
     if (filters.studentPaymentStatus && r.paymentStatus!==filters.studentPaymentStatus) return false;
-    if (filters.physicianPaymentStatus && r.physicianPaymentStatus!==filters.physicianPaymentStatus) return false;
     if (filters.teamMember && !contains(r.teamMember,filters.teamMember)) return false;
     return true;
   }),[rows,filters]);
@@ -255,12 +340,9 @@ export default function PhysicianPaymentsReport() {
     if(filters.paymentDateTo && (!dateValue(b.paymentDate) || iso(b.paymentDate)>filters.paymentDateTo)) return false;
     return true;
   }),[batches,visibleBatchIds,filters]);
-  const displayedRows = useMemo(()=>{
-    const paymentFilterActive=!!(filters.paymentMethod||filters.paymentDateFrom||filters.paymentDateTo);
-    return paymentFilterActive?filteredRows.filter(r=>r.batchIds.some(id=>filteredBatches.some(b=>b.id===id))):filteredRows;
-  },[filteredRows,filteredBatches,filters]);
+  const displayedRows = useMemo(()=>filteredRows.filter(r=>r.physicianPaymentStatus!=='Paid to Physician' && (!filters.physicianPaymentStatus || r.physicianPaymentStatus===filters.physicianPaymentStatus)),[filteredRows,filters.physicianPaymentStatus]);
   const stats = useMemo(()=>({
-    payable:displayedRows.reduce((s,r)=>s+num(r.physicianRate),0),
+    payable:displayedRows.filter(r=>r.physicianPaymentStatus==='Due to Physician').reduce((s,r)=>s+num(r.physicianRate),0),
     studentCollected:displayedRows.reduce((s,r)=>s+r.studentPaid,0),
     paidBatches:filteredBatches.reduce((s,b)=>s+b.amount,0),
     unknownRates:displayedRows.filter(r=>r.physicianRate===null).length
@@ -274,8 +356,8 @@ export default function PhysicianPaymentsReport() {
   const dateField = (key,label) => <Grid item xs={12} sm={6} md={3}><TextField size="small" fullWidth label={label} type="date"
     InputLabelProps={{shrink:true}} value={filters[key]||''} onChange={e=>change(key,e.target.value)}/></Grid>;
   const downloadRotations = ()=>exportCSV('Physician_Rotations_Report.csv',
-    ['Student ID','Student Name','Email','Rotation','Location','Physician','Rotation Start / Due Date','Rotation Status','Student Payment Status','Student Fee','Student Paid (excl. application fee)','Physician Rate','Physician Payment Status','Linked Batch IDs'],
-    displayedRows.map(r=>[r.studentId,r.student,r.email,r.rotationKey,r.site,r.physician,dateStr(r.startDate),r.rotationStatus,r.paymentStatusRaw,r.studentCharged??'',r.studentPaid,r.physicianRate??'',r.physicianPaymentStatus,r.batchIds.join('; ')]));
+    ['Student ID','Student Name','Email','Rotation','Location','Physician','Rotation Start / Due Date','Rotation Status','Student Payment Status','Student Fee','Discount','Coupon','Actual Physician Paid','Physician Payment Date','Physician Payment Mode','Physician Payment Notes','Student Paid (excl. application fee)','Physician Rate','Physician Payment Status','Linked Batch IDs'],
+    displayedRows.map(r=>[r.studentId,r.student,r.email,r.rotationKey,r.site,r.physician,dateStr(r.startDate),r.rotationStatus,r.paymentStatusRaw,r.studentCharged??'',r.discount??'',r.coupons.join('; '),r.actualPaid??'',dateStr(r.actualDate),r.actualMethod,r.actualNotes,r.studentPaid,r.physicianRate??'',r.physicianPaymentStatus,r.batchIds.join('; ')]));
   const downloadBatches = ()=>exportCSV('Physician_Payment_Batches.csv',
     ['Physician','Payment ID','Payment Date','Amount','Payment Method','Students in Batch','Notes'],
     filteredBatches.map(b=>[b.physician,b.paymentKey,dateStr(b.paymentDate),b.amount,b.method,b.studentCount,b.notes]));
@@ -290,15 +372,15 @@ export default function PhysicianPaymentsReport() {
         {field('duePeriod','Payment Due to Physician (Rotation Start)',periodOptions.filter(x=>x[0]!=='today'))}
         {filters.duePeriod==='custom'&&<>{dateField('dueFrom','Due From')}{dateField('dueTo','Due To')}</>}
         {field('physician','Physician Name')}{field('site','Location Site / Code')}
-        {field('student','Student Name / ID / Email')}{field('rotationStatus','Rotation Status')}
+        {field('student','Student Name / ID / Email')}{field('rotationStatus','Rotation Status',[['','All'],...[...new Set([...ROTATION_STATUSES,...rows.map(r=>r.rotationStatus).filter(Boolean),filters.rotationStatus].filter(Boolean))].map(v=>[v,v])])}
         {field('studentPaymentStatus','Student Payment Status',[['','All'],['Pending','Pending'],['Approved','Approved'],['Paid','Paid'],['On Hold','On Hold']])}
-        {field('physicianPaymentStatus','Physician Payment Status',[['','All'],['Included in payment batch','Included in payment batch'],['Not recorded','Not recorded']])}
+        {field('physicianPaymentStatus','Upper Table Payment Status',[['','All'],...['Due to Physician','Physician Collects Fee','Needs Verification'].map(v=>[v,v])])}
         {dateField('paymentDateFrom','Physician Payment Date From')}{dateField('paymentDateTo','Physician Payment Date To')}
         {field('paymentMethod','Physician Payment Method',[['','All'],...['Stripe','Zelle','Wire','Transfer','Cheque'].map(v=>[v,v])])}
         {field('teamMember','Team Member (unmapped)')}
       </Grid>
       <Box sx={{display:'flex',gap:1,flexWrap:'wrap',mt:2}}>
-        <Button variant="contained" onClick={load} disabled={busy}>{busy?'Loading...':'Load / Refresh Report'}</Button>
+        <Button variant="contained" onClick={load} disabled={busy||!ready}>{busy?'Loading...':'Load / Refresh Report'}</Button>
         <Button variant="outlined" onClick={saveFilters} disabled={saving}>{saving?'Saving...':'Save Filters'}</Button>
         <Button variant="text" onClick={()=>setFilters(EMPTY)}>Reset Filters</Button>
       </Box>
@@ -313,25 +395,32 @@ export default function PhysicianPaymentsReport() {
       <Grid container spacing={2} sx={{mb:2}}>
         {[
           ['Matching Rotations',displayedRows.length],
-          ['Physician Rate Total',money(stats.payable)],
+          ['Due Physician Reference Rates',money(stats.payable)],
           ['Student Rotation Payments',money(stats.studentCollected)],
           ['Linked Physician Batch Payments',money(stats.paidBatches)]
         ].map(([label,value])=><Grid item xs={12} sm={6} md={3} key={label}><Paper sx={{p:2}}><Typography variant="caption">{label}</Typography><Typography variant="h6">{value}</Typography></Paper></Grid>)}
       </Grid>
       {stats.unknownRates>0&&<Alert severity="warning" sx={{mb:2}}>{stats.unknownRates} rotations have no matching PhysicianToBePaid rate; totals exclude their unknown rates.</Alert>}
       <Box sx={{display:'flex',justifyContent:'space-between',alignItems:'center',mb:1,gap:1}}>
-        <Typography variant="h6">Student Rotations</Typography><Button onClick={downloadRotations} variant="outlined">Export Rotations CSV</Button>
+        <Typography variant="h6">Student Rotations</Typography><Button onClick={()=>downloadRotations()} variant="outlined">Export Rotations CSV</Button>
+      </Box>
+      <Box sx={{display:'flex',gap:1,flexWrap:'wrap',mb:2}}>
+        {Object.keys(paymentColors).filter(status=>status!=='Paid to Physician').map(status=><Chip key={status} label={status} size="small" sx={{bgcolor:paymentColors[status].tag,color:paymentColors[status].text,fontWeight:600}}/>)}
       </Box>
       <TableContainer component={Paper} sx={{mb:3,maxHeight:520}}><Table stickyHeader size="small">
-        <TableHead><TableRow>{['Student','Location','Physician','Rotation Start / Due','Rotation Status','Student Payment Status','Student Paid','Physician Rate','Physician Payment','Linked Batches'].map(t=><TableCell key={t}>{t}</TableCell>)}</TableRow></TableHead>
-        <TableBody>{displayedRows.map(r=><TableRow key={r.id} hover>
-          <TableCell>{r.student}<Typography variant="caption" display="block">{r.studentId}</Typography></TableCell>
+        <TableHead><TableRow>{['Student','Location','Physician','Rotation Start / Due','Rotation Status','Student Payment Status','Student Fee','Discount','Student Paid','Physician Rate','Actual Physician Paid','Payment Details','Physician Payment','Linked Batches'].map(t=><TableCell key={t}>{t}</TableCell>)}</TableRow></TableHead>
+        <TableBody>{displayedRows.map(r=><TableRow key={r.id} hover sx={{backgroundColor:paymentColors[r.physicianPaymentStatus]?.row, '&:hover':{backgroundColor:paymentColors[r.physicianPaymentStatus]?.hover}, '& td:first-of-type':{borderLeft:`4px solid ${paymentColors[r.physicianPaymentStatus]?.tag || '#9e9e9e'}`}}}>
+          <TableCell>{r.student}<br></br>({r.email ? <a href={`/admin/userdetails/${encodeURIComponent(r.uid)}`} target="_blank" rel="noopener noreferrer">{r.email}</a> : '—'})<Typography variant="caption" display="block">{r.studentId}</Typography></TableCell>
           <TableCell>{r.site}</TableCell><TableCell>{r.physician}</TableCell>
-          <TableCell>{dateStr(r.startDate)}</TableCell><TableCell>{r.rotationStatus}</TableCell>
+          <TableCell>{dateStr(r.startDate)}</TableCell><TableCell>{r.physicianPaymentStatus==='Due to Physician' ? <TextField select size="small" fullWidth value={r.rotationStatus || ''} disabled={busy || !!statusSaving[r.id]} onChange={e=>updateRotationStatus(r,e.target.value)} sx={{minWidth:220}} SelectProps={{displayEmpty:true}}>
+            <MenuItem value="" disabled>Select rotation status</MenuItem>
+            {r.rotationStatus && !ROTATION_STATUSES.includes(r.rotationStatus) && <MenuItem value={r.rotationStatus} disabled>{r.rotationStatus}</MenuItem>}
+            {ROTATION_STATUSES.map(status=><MenuItem key={status} value={status}>{status}</MenuItem>)}
+          </TextField> : r.rotationStatus}{statusSaving[r.id] && <Typography variant="caption">Saving...</Typography>}</TableCell>
           <TableCell><Chip size="small" label={r.paymentStatusRaw||'Not specified'}/></TableCell>
-          <TableCell>{money(r.studentPaid)}</TableCell><TableCell>{r.physicianRate===null?'Unknown':money(r.physicianRate)}</TableCell>
-          <TableCell>{r.physicianPaymentStatus}</TableCell><TableCell>{r.batchIds.map(x=>x.split('|').pop()).join(', ')||'—'}</TableCell>
-        </TableRow>)}{!displayedRows.length&&<TableRow><TableCell colSpan={10}>No matching rotations.</TableCell></TableRow>}</TableBody>
+          <TableCell>{r.studentCharged===null?'Unknown':money(r.studentCharged)}</TableCell><TableCell>{r.discount===null?'Verify coupon':money(r.discount)}<Typography variant='caption' display='block'>{r.coupons.join('; ')}</Typography></TableCell><TableCell>{money(r.studentPaid)}</TableCell><TableCell>{r.physicianRate===null?'Unknown':money(r.physicianRate)}</TableCell>
+          <TableCell>{r.actualPaid===null?'—':money(r.actualPaid)}</TableCell><TableCell>{dateStr(r.actualDate)} {r.actualMethod}<Typography variant='caption' display='block'>{r.actualNotes}</Typography></TableCell><TableCell><Chip size="small" label={r.physicianPaymentStatus} sx={{bgcolor:paymentColors[r.physicianPaymentStatus]?.tag,color:paymentColors[r.physicianPaymentStatus]?.text,fontWeight:600}}/></TableCell><TableCell>{r.batchIds.map(x=>x.split('|').pop()).join(', ')||'—'}</TableCell>
+        </TableRow>)}{!displayedRows.length&&<TableRow><TableCell colSpan={14}>No matching rotations.</TableCell></TableRow>}</TableBody>
       </Table></TableContainer>
       <Box sx={{display:'flex',justifyContent:'space-between',alignItems:'center',mb:1,gap:1}}>
         <Typography variant="h6">Physician Payment Batches</Typography><Button onClick={downloadBatches} variant="outlined">Export Payments CSV</Button>
@@ -339,9 +428,26 @@ export default function PhysicianPaymentsReport() {
       <TableContainer component={Paper}><Table size="small"><TableHead><TableRow>
         {['Physician','Payment ID','Payment Date','Amount','Method','Students in Batch','Notes'].map(x=><TableCell key={x}>{x}</TableCell>)}
       </TableRow></TableHead><TableBody>{filteredBatches.map(b=><TableRow key={b.id}>
-        <TableCell>{b.physician}</TableCell><TableCell>{b.paymentKey}</TableCell><TableCell>{dateStr(b.paymentDate)}</TableCell>
+        <TableCell>{b.physician}</TableCell><TableCell><Button size="small" onClick={()=>openBatch(b)} sx={{textTransform:'none',textDecoration:'underline'}}>{b.paymentKey}</Button></TableCell><TableCell>{dateStr(b.paymentDate)}</TableCell>
         <TableCell>{money(b.amount)}</TableCell><TableCell>{b.method}</TableCell><TableCell>{b.studentCount}</TableCell><TableCell>{b.notes}</TableCell>
       </TableRow>)}{!filteredBatches.length&&<TableRow><TableCell colSpan={7}>No linked payment batches.</TableCell></TableRow>}</TableBody></Table></TableContainer>
     </>}
+    <Dialog open={!!batchDetail} onClose={closeBatch} fullWidth maxWidth="lg">
+      <DialogTitle>{batchDetail?.batch.physician} — {batchDetail?.batch.paymentKey}</DialogTitle>
+      <DialogContent dividers>
+        {batchDetail && <>
+          <Typography sx={{mb:2}}>Batch amount: {money(batchDetail.batch.amount)} | {dateStr(batchDetail.batch.paymentDate)} | {batchDetail.batch.method}</Typography>
+          {batchDetail.loading && <CircularProgress size={24}/>}
+          {!!batchDetail.error && <Alert severity="error">{batchDetail.error}</Alert>}
+          {!batchDetail.loading && !batchDetail.error && <>
+            <Alert severity="info" sx={{mb:2}}>All student/location links in this batch are shown, including rotations outside the selected report dates. Individual recorded amounts are for reference and are not allocations of this batch.</Alert>
+            <TableContainer><Table size="small"><TableHead><TableRow>{['Student','Email','Student ID','Rotation Code','Rotation Start Date','Recorded Physician Payment'].map(t=><TableCell key={t}>{t}</TableCell>)}</TableRow></TableHead><TableBody>
+              {batchDetail.students.map(r=><TableRow key={r.link} sx={{bgcolor:'#e8f5e9'}}><TableCell>{r.name}</TableCell><TableCell>{r.email ? <a href={`/admin/userdetails/${encodeURIComponent(r.uid)}`} target="_blank" rel="noopener noreferrer">{r.email}</a> : '—'}</TableCell><TableCell>{r.studentId||'—'}</TableCell><TableCell>{r.site}</TableCell><TableCell>{r.dates||'—'}</TableCell><TableCell>{r.amount===null?'Not established':money(r.amount)}</TableCell></TableRow>)}
+              {!batchDetail.students.length && <TableRow><TableCell colSpan={6}>No student links recorded in this batch.</TableCell></TableRow>}
+            </TableBody></Table></TableContainer>
+          </>}
+        </>}
+      </DialogContent><DialogActions><Button onClick={closeBatch}>Close</Button></DialogActions>
+    </Dialog>
   </Box>;
 }

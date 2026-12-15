@@ -25,7 +25,7 @@ export function AdminAccountManager() {
     setMessage("");
     try {
       if (!(await getSchedulerAccess()).isAdmin)
-        throw new Error("Administrator access required.");
+        throw new Error("Administrator access required .");
       await fn();
     } catch (error) {
       setMessage(error.message);
